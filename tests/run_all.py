@@ -51,6 +51,10 @@ SCRIPTS = (
     "verify_causal_release_scope.py",
     "verify_normalize.py",
     "verify_sources.py",
+    # verify_sources перевіряє АДАПТЕРИ на фікстурі з текою «fixture», тож
+    # маркерна логіка `_sources()` лишалася без тесту — і дефект «точка не
+    # замінювалась» пройшов 37 зелених перевірок. Цей тест закриває саме її.
+    "verify_journal_marker.py",
     "verify_surfaces.py",
     "verify_auto_capture.py",
     "verify_archive_failure.py",

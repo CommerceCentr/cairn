@@ -62,8 +62,29 @@ def mixed_mutation_paths(events: list[dict], repo: Path,
     return False
 
 
+def journal_marker(repo: Path) -> str:
+    r"""Імʼя теки журналів Claude Code за шляхом репозиторію.
+
+    Claude Code кодує шлях у `~/.claude/projects/<slug>`, замінюючи на дефіс
+    і розділювачі, і ТОЧКУ: шлях `/srv/shop.loc` дає `-srv-shop-loc`.
+
+    Виміряно 2026-12-03: стара редакція замінювала лише `:`, `\` і `/`, тож
+    у маркері лишалася точка, і `startswith` не влучав НІ РАЗУ для жодного
+    репозиторію, чия тека містить точку. На машині, де це знайшли, такими
+    були всі пʼять проєктів родини (`*.loc`, `*.one`): 0 влучань проти
+    1, 1, 1, 12 і 9 після заміни точки. Наслідок був мовчазний —
+    `sessions_seen: 0` виглядає як «сесій не було», а не як «шукали не там».
+
+    Функція винесена окремо навмисно: логіка жила всередині генератора
+    `_sources`, недосяжна для тесту без файлової фікстури, і саме тому
+    дефект пройшов 37 зелених перевірок.
+    """
+    return (str(repo).replace(":", "-").replace("\\", "-")
+            .replace("/", "-").replace(".", "-").lower())
+
+
 def _sources(repo: Path, db: Path | None):
-    marker = str(repo).replace(":", "-").replace("\\", "-").replace("/", "-").lower()
+    marker = journal_marker(repo)
     claude_root = Path.home() / ".claude" / "projects"
     if claude_root.is_dir():
         for folder in claude_root.iterdir():
