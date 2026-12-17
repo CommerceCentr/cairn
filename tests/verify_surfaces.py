@@ -30,7 +30,7 @@ from cairn_unified import db, ontology  # noqa: E402
 PKG = ROOT / "cairn_unified"
 
 #: Таблиці, які заповнює не проєкція, а сам `Store.append`.
-DIRECT_WRITES = {"events", "schema_meta"}
+DIRECT_WRITES = {"events", "schema_meta", "ledger_state"}
 
 
 def handlers() -> dict[str, str]:

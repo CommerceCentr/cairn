@@ -10,8 +10,11 @@ SCHEMA_VERSION = "2.0"
 #: 2 — додано `object_revisions` (v3 §18.1).
 #: 3 — `relations.condition_json`: докази на ребрі (намір і мотив саме
 #: цієї правки) писались у журнал і втрачались у проєкції.
+#: 4 — `code_symbols.own_revision`; `search_fallback` має явний цілий ключ
+#: (адреса рядка `search_fts`); ревізії символів пишуться лише за зміни
+#: змісту, зниклі символи закриваються (`valid_until`).
 #: Проєкція похідна від журналу, тому міграція = перебудова, а не ALTER.
-DB_SCHEMA_VERSION = 3
+DB_SCHEMA_VERSION = 4
 
 RELATION_REGISTRY: dict[str, dict] = {
     "depends_on": {"effect": "hard", "blocks": True},

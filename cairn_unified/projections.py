@@ -20,13 +20,20 @@ def _loads(text: str | None, fallback):
 
 
 def index_text(con: sqlite3.Connection, object_id: str, title: str, body: str) -> None:
-    con.execute("INSERT OR REPLACE INTO search_fallback(object_id, title, body) VALUES (?, ?, ?)",
-                (object_id, title or "", body or ""))
+    # Рядок search_fts адресується цілим `search_fallback.id`, а не колонкою
+    # object_id: вона UNINDEXED, і `DELETE ... WHERE object_id = ?` читав
+    # увесь індекс на кожний обʼєкт.
+    con.execute(
+        "INSERT INTO search_fallback(object_id, title, body) VALUES (?, ?, ?) "
+        "ON CONFLICT(object_id) DO UPDATE SET title = excluded.title, body = excluded.body",
+        (object_id, title or "", body or ""))
     if has_fts(con):
-        con.execute("DELETE FROM search_fts WHERE object_id = ?", (object_id,))
+        row_id = con.execute(
+            "SELECT id FROM search_fallback WHERE object_id = ?", (object_id,)).fetchone()[0]
+        con.execute("DELETE FROM search_fts WHERE rowid = ?", (row_id,))
         con.execute(
-            "INSERT INTO search_fts(object_id, title, body) VALUES (?, ?, ?)",
-            (object_id, title or "", body or ""),
+            "INSERT INTO search_fts(rowid, object_id, title, body) VALUES (?, ?, ?, ?)",
+            (row_id, object_id, title or "", body or ""),
         )
 
 
@@ -191,45 +198,123 @@ def _evidence(con, event, p):
     )
 
 
+#: Поля, зміна яких є зміною ЗМІСТУ символа. Зсув рядків (`span`) і HEAD сюди
+#: не входять: це положення й момент, а не зміст.
+_CONTENT = ("stable_key", "language", "qualified_name", "fingerprint", "body_fingerprint",
+            "precision", "path")
+
+
+def _symbol_row(sym: dict, p: dict) -> dict:
+    return {
+        "id": sym["id"], "stable_key": sym["stable_key"], "language": sym["language"],
+        "qualified_name": sym["qualified_name"], "fingerprint": sym["fingerprint"],
+        "body_fingerprint": sym.get("body_fingerprint") or sym["fingerprint"],
+        "revision": sym.get("revision") or p["revision"], "path": sym["path"],
+        "span_json": _j(sym.get("span") or {}),
+        "precision": sym.get("precision") or "structural",
+        # Власна ревізія (історичний файл, збережений при частковій індексації):
+        # її не підміняє HEAD, і свіжість у context.py рахується від неї.
+        "own": 1 if sym.get("revision") else 0,
+    }
+
+
+def _symbol_object(row: dict, repo: str, revision: str, when: str, *, valid_from: str,
+                   recorded_at: str) -> dict:
+    return {
+        "id": row["id"],
+        "object_type": "symbol",
+        "namespace": f"repo:{repo}",
+        "stable_key": row["stable_key"],
+        "schema_version": "2.0",
+        # Було "current" — значення FRESHNESS у полі життєвого циклу.
+        # Свіжість символа НЕ зберігається: context.py виводить її
+        # порівнянням revision, і друга копія того самого факту
+        # розходилася б із першою.
+        "lifecycle_state": "accepted",
+        "title": row["qualified_name"],
+        "summary": row["path"],
+        "trust_class": "source_observed",
+        # recorded_at — перша поява; valid_from — остання (повторна) поява;
+        # updated_at — остання зміна змісту; provenance.revision — коміт цієї
+        # зміни. Раніше всі чотири дорівнювали часу останньої індексації.
+        "valid_from": valid_from,
+        "valid_until": None,
+        "recorded_at": recorded_at,
+        "updated_at": when,
+        "semantic": {"kind": "code_symbol", "scope": [row["path"]], "precision": row["precision"]},
+        "provenance": {"revision": revision, "source": "code-index",
+                       "fingerprint": row["fingerprint"]},
+    }
+
+
 def _code(con, event, p):
+    """Знімок символів -> різниця з поточним станом.
+
+    Стан беремо з `code_symbols` (зміст) і `objects` (життєвий цикл), а не з
+    події: тоді живе дописування й перебудова з журналу проходять той самий
+    шлях і дають однакові `objects`, `object_revisions`, `code_symbols`.
+    """
     repo = p["repo_id"]
-    con.execute("DELETE FROM code_symbols WHERE repo_id = ?", (repo,))
+    head, when = p["revision"], event["recorded_at"]
+    # Дублікати id в одній події: останній виграє, як це було з
+    # INSERT OR REPLACE. Нинішні індексатори їх не породжують (адреса
+    # унікальна в межах файла, шлях входить у id), але подія може бути чужою.
+    wanted = {sym["id"]: _symbol_row(sym, p) for sym in p.get("symbols") or []}
+    current = {row["id"]: row for row in con.execute(
+        "SELECT * FROM code_symbols WHERE repo_id = ?", (repo,))}
+    objects = {row["id"]: row for row in con.execute(
+        "SELECT id, valid_from, valid_until, recorded_at FROM objects "
+        "WHERE object_type = 'symbol' AND namespace = ?", (f"repo:{repo}",))}
+
+    for sid, row in wanted.items():
+        old = current.get(sid)
+        obj = objects.get(sid)
+        alive = obj is not None and obj["valid_until"] is None
+        fields = (row["id"], repo, row["stable_key"], row["language"], row["qualified_name"],
+                  row["fingerprint"], row["body_fingerprint"], row["revision"], row["path"],
+                  row["span_json"], row["precision"], row["own"])
+        if old is None:
+            con.execute(
+                """INSERT OR REPLACE INTO code_symbols(
+                    id, repo_id, stable_key, language, qualified_name, fingerprint,
+                    body_fingerprint, revision, path, span_json, precision, own_revision)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", fields)
+        changed = old is not None and any(old[name] != row[name] for name in _CONTENT)
+        if old is not None and (changed or old["span_json"] != row["span_json"]
+                                or old["own_revision"] != row["own"]
+                                or (row["own"] and old["revision"] != row["revision"])):
+            con.execute(
+                """UPDATE code_symbols SET stable_key = ?, language = ?, qualified_name = ?,
+                    fingerprint = ?, body_fingerprint = ?, revision = ?, path = ?,
+                    span_json = ?, precision = ?, own_revision = ? WHERE id = ?""",
+                fields[2:] + (sid,))
+        if alive and old is not None and not changed:
+            continue                      # зміст той самий: ні ревізії, ні FTS
+        # Поява (нова або повторна після закриття) чи справжня зміна змісту.
+        first = obj["recorded_at"] if obj is not None else when
+        stay = obj["valid_from"] if (alive and obj is not None) else when
+        _object(con, event, _symbol_object(row, repo, head, when, valid_from=stay, recorded_at=first))
+    # Свіжість у context.py читає `code_symbols.revision`: символам без власної
+    # ревізії одним запитом ставимо HEAD (в унесених вище вже HEAD).
+    con.execute(
+        "UPDATE code_symbols SET revision = ? WHERE repo_id = ? AND own_revision = 0 AND revision <> ?",
+        (head, repo, head))
+    # Зниклі символи: рядок виходить із поточного індексу, обʼєкт закривається
+    # в часі (valid_until), а не лишається «чинним» без підстав.
+    gone = [sid for sid in current if sid not in wanted]
+    gone += [sid for sid, obj in objects.items()
+             if sid not in wanted and sid not in current and obj["valid_until"] is None]
+    for sid in gone:
+        con.execute("DELETE FROM code_symbols WHERE id = ?", (sid,))
+        obj = objects.get(sid)
+        if obj is None or obj["valid_until"] is not None:
+            continue
+        body = json.loads(con.execute(
+            "SELECT payload_json FROM objects WHERE id = ?", (sid,)).fetchone()[0])
+        body["valid_until"] = when
+        body["updated_at"] = when
+        _object(con, event, body)
     con.execute("DELETE FROM code_edges WHERE repo_id = ?", (repo,))
-    for sym in p.get("symbols") or []:
-        con.execute(
-            """INSERT OR REPLACE INTO code_symbols(
-                id, repo_id, stable_key, language, qualified_name, fingerprint,
-                body_fingerprint, revision, path, span_json, precision)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                sym["id"], repo, sym["stable_key"], sym["language"], sym["qualified_name"],
-                sym["fingerprint"], sym.get("body_fingerprint") or sym["fingerprint"],
-                sym.get("revision") or p["revision"], sym["path"],
-                _j(sym.get("span") or {}), sym.get("precision") or "structural",
-            ),
-        )
-        obj = {
-            "id": sym["id"],
-            "object_type": "symbol",
-            "namespace": f"repo:{repo}",
-            "stable_key": sym["stable_key"],
-            "schema_version": "2.0",
-            # Було "current" — значення FRESHNESS у полі життєвого циклу.
-            # Свіжість символа НЕ зберігається: context.py виводить її
-            # порівнянням revision, і друга копія того самого факту
-            # розходилася б із першою.
-            "lifecycle_state": "accepted",
-            "title": sym["qualified_name"],
-            "summary": sym["path"],
-            "trust_class": "source_observed",
-            "valid_from": event["recorded_at"],
-            "valid_until": None,
-            "recorded_at": event["recorded_at"],
-            "updated_at": event["recorded_at"],
-            "semantic": {"kind": "code_symbol", "scope": [sym["path"]], "precision": sym.get("precision")},
-            "provenance": {"revision": p["revision"], "source": "code-index"},
-        }
-        _object(con, event, obj)
     for edge in p.get("edges") or []:
         con.execute(
             """INSERT INTO code_edges(

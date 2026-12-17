@@ -13,7 +13,7 @@
 
 Cairn Unified — локальний Event Ledger і project graph. Жодного хмачного
 API, жодного демона, жодної зовнішньої БД. Версія пакета `2.0.0`,
-`SCHEMA_VERSION = "2.0"`, `DB_SCHEMA_VERSION = 3`.
+`SCHEMA_VERSION = "2.0"`, `DB_SCHEMA_VERSION = 4`.
 
 ```text
 .cairn/

@@ -29,6 +29,14 @@ SCRIPTS = (
     "test_unified_federation.py",
     "test_unified_mcp.py",
     "test_unified_hardening.py",
+    # Проєкція символів різницею; дешеве відкриття, ledger_diverged, атомарна
+    # перебудова й замок міграції — кожне твердження вимірювалось падінням на
+    # старому коді (impl/progress.md).
+    "test_unified_code_projection.py",
+    "test_unified_store_open.py",
+    # Єдиний писар: розвилка журналу навколо підміни бази, обрив між
+    # перейменуваннями objects/, пошук із видимістю до LIMIT.
+    "test_unified_writer_lock.py",
     "verify_was_rationale.py",
     "verify_auto_gate.py",
     "verify_causal_history.py",

@@ -415,8 +415,9 @@ def import_bundle(store, bundle: dict, *, actor: dict) -> dict:
                     "problems": checked.get("problems")}
         lp = ledger.ledger_path(Path(store.root))
         lp.parent.mkdir(parents=True, exist_ok=True)
-        lp.write_text("".join(canonical(e) + "\n" for e in (fed.get("events") or [])),
-                      encoding="utf-8", newline="\n")
+        with store.writer_lock():                 # журнал пише один писар
+            lp.write_text("".join(canonical(e) + "\n" for e in (fed.get("events") or [])),
+                          encoding="utf-8", newline="\n")
         store.rebuild()
         causal_events = len(fed.get("events") or [])
 

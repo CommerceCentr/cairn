@@ -14,41 +14,73 @@ def ledger_path(root: Path) -> Path:
     return root / ".cairn" / "events" / "ledger.jsonl"
 
 
-def read_events(path: Path) -> list[dict]:
+def iter_events(path: Path, start: int = 0, limit: int | None = None):
+    """Потокове читання: (подія, зсув рядка в байтах, довжина рядка з переводом).
+
+    `start` — зсув початку рядка (межа подій), не довільний байт. `limit` —
+    читати лише повні рядки, що закінчуються в межах цього розміру: так
+    побудова без замка не ковтає рядок, який писар допише просто зараз.
+    """
     if not path.exists():
-        return []
-    out: list[dict] = []
-    with path.open("r", encoding="utf-8") as fh:
+        return
+    with path.open("rb") as fh:
+        fh.seek(start)
+        offset = start
         for line_no, line in enumerate(fh, 1):
+            length = len(line)
+            if limit is not None and (offset + length > limit or not line.endswith(b"\n")):
+                return
             raw = line.strip()
-            if not raw:
-                continue
-            try:
-                out.append(json.loads(raw))
-            except json.JSONDecodeError as exc:
-                raise CairnError("ledger_corrupt", f"рядок {line_no} не є JSON") from exc
-    return out
+            if raw:
+                try:
+                    event = json.loads(raw)
+                except ValueError as exc:     # JSONDecodeError і UnicodeDecodeError
+                    raise CairnError("ledger_corrupt", f"рядок {line_no} не є JSON") from exc
+                yield event, offset, length
+            offset += length
 
 
-def append_line(path: Path, event: dict) -> None:
+def read_events(path: Path) -> list[dict]:
+    return [event for event, _offset, _length in iter_events(path)]
+
+
+def read_line_at(path: Path, offset: int, length: int) -> bytes:
+    with path.open("rb") as fh:
+        fh.seek(offset)
+        return fh.read(length)
+
+
+def append_line(path: Path, event: dict) -> tuple[int, int]:
+    """Дописати подію; повертає (зсув, довжина) рядка в байтах."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    line = canonical(event) + "\n"
-    with path.open("a", encoding="utf-8", newline="\n") as fh:
+    line = (canonical(event) + "\n").encode("utf-8")
+    with path.open("ab") as fh:
+        offset = fh.seek(0, os.SEEK_END)
         fh.write(line)
         fh.flush()
         os.fsync(fh.fileno())
+    return offset, len(line)
 
 
-def append_lines(path: Path, events: list[dict]) -> None:
-    """Persist one transaction's contiguous events with a single sync."""
+def append_lines(path: Path, events: list[dict]) -> tuple[int, int, int] | None:
+    """Persist one transaction's contiguous events with a single sync.
+
+    Повертає (зсув першого рядка, зсув останнього, довжина останнього).
+    """
     if not events:
-        return
+        return None
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8", newline="\n") as fh:
+    with path.open("ab") as fh:
+        first = fh.seek(0, os.SEEK_END)
+        last = first
+        length = 0
         for event in events:
-            fh.write(canonical(event) + "\n")
+            line = (canonical(event) + "\n").encode("utf-8")
+            last, length = fh.tell(), len(line)
+            fh.write(line)
         fh.flush()
         os.fsync(fh.fileno())
+    return first, last, length
 
 
 def chain_hash(prev: str, seq: int, event_id: str, event_type: str, phash: str,

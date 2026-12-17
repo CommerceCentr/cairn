@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import random
 import shutil
 import sqlite3
+import threading
+import time
 from pathlib import Path
 
 from . import ledger, projections
-from .canon import canonical, iso, payload_hash, prefixed, utcnow, write_json_atomic
+from .canon import canonical, iso, payload_hash, prefixed, sha256_text, utcnow, write_json_atomic
 from .db import connect, ensure, set_version as db_set_version, stored_version as db_stored_version
 from .errors import CairnError
 from .ledger import chain_hash
@@ -28,12 +32,95 @@ INIT_FOLDERS = (
 #: виклик CLI, тож кеш не застаріває; `rebuild`/`migrate` його скидають.
 _ENSURED: set[str] = set()
 
+#: Скільки чекати замок записувача (як `busy_timeout` бази), секунд.
+WRITER_WAIT = 5.0
+#: Журнал порядку замків для тестів: None — не вестись.
+LOCK_TRACE: list | None = None
+_WRITERS: dict[str, dict] = {}
+_WRITERS_GUARD = threading.Lock()
+
+
+def _trace(entry: str) -> None:
+    if LOCK_TRACE is not None:
+        LOCK_TRACE.append(entry)
+
+
+class _WriterLock:
+    """Єдиний писар сховища: замок ОС (відпускається разом із процесом) + RLock.
+
+    Порядок замків скрізь однаковий: `rebuild.lock` -> `ledger.lock` -> запис у
+    SQLite. Повторний вхід того самого потоку не блокується; інші потоки й
+    процеси чекають до `WRITER_WAIT` і отримують `store_locked`.
+    """
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+
+    def __enter__(self) -> "_WriterLock":
+        with _WRITERS_GUARD:
+            entry = _WRITERS.setdefault(str(self.path), {
+                "rlock": threading.RLock(), "depth": 0, "os": None})
+        self.entry = entry
+        if not entry["rlock"].acquire(timeout=WRITER_WAIT):
+            raise self._busy()
+        try:
+            if entry["depth"] == 0:
+                from .zones import _NonBlockingLock
+                deadline = time.monotonic() + WRITER_WAIT
+                while True:
+                    lock = _NonBlockingLock(self.path)
+                    try:
+                        lock.__enter__()
+                    except OSError as exc:       # файл замка лише для читання / недоступний
+                        raise CairnError("store_lock_unavailable",
+                                         f"не вдалося відкрити {self.path.name} для замка ({exc})",
+                                         exit_code=4) from exc
+                    if lock.held:
+                        break
+                    if time.monotonic() >= deadline:
+                        raise self._busy()
+                    time.sleep(0.02)
+                entry["os"] = lock
+                _trace("writer:acquire")
+            entry["depth"] += 1
+        except BaseException:
+            entry["rlock"].release()
+            raise
+        return self
+
+    def __exit__(self, *exc) -> None:
+        entry = self.entry
+        entry["depth"] -= 1
+        try:
+            if entry["depth"] == 0:
+                _trace("writer:release")
+                lock, entry["os"] = entry["os"], None
+                lock.__exit__(None, None, None)
+        finally:
+            entry["rlock"].release()
+
+    @staticmethod
+    def _busy() -> CairnError:
+        return CairnError("store_locked",
+                          "сховище зайняте іншим записувачем (database is locked: ledger.lock); "
+                          "повторіть пізніше", exit_code=4)
+
+
+class _SwapBusy(Exception):
+    """Підміну не вдалося виконати зараз (базу тримає читач): можна повторити."""
+
 
 class Store:
     def __init__(self, root: Path):
         self.root = Path(root)
         self.cairn = self.root / ".cairn"
         self.db_path = self.cairn / "runtime" / "cairn.sqlite"
+        self.objects_dir = self.cairn / "objects"
+        self._build_phase = False       # довга побудова нової бази йде без замка записувача
+        self._verify_chain = False
+        # (розмір, chain_hash, mtime_ns) журналу одразу після НАШОГО останнього запису
+        self._known_head: tuple | None = None
+        self._pending_materialize: list[dict] | None = None
         self.correlation_id: str | None = None
         self._pending_ledger: list[dict] | None = None
 
@@ -45,11 +132,13 @@ class Store:
         return iso(self.clock())
 
     @classmethod
-    def open(cls, root: Path) -> "Store":
+    def open(cls, root: Path, *, migrate: bool = True) -> "Store":
+        """`migrate=False` — для хуків: стара схема дає `migration_required`, а не перебудову."""
         store = cls(root)
         if not (store.cairn / "manifest.json").exists():
             raise CairnError("not_initialized", "немає .cairn/manifest.json — спочатку project init", exit_code=2)
-        store.migrate()
+        store.migrate(allow=migrate)
+        store.finish_objects_swap()
         store.reconcile()
         return store
 
@@ -113,24 +202,57 @@ class Store:
         finally:
             con.close()
 
-    def migrate(self) -> dict:
+    @contextlib.contextmanager
+    def _rebuild_lock(self, code: str):
+        """Одна перебудова на сховище. Замок ОС: убитий процес його не тримає."""
+        from .zones import _NonBlockingLock
+        lock = _NonBlockingLock(self.cairn / "runtime" / "rebuild.lock")
+        try:
+            lock.__enter__()
+        except OSError as exc:
+            raise CairnError("store_lock_unavailable",
+                             f"не вдалося відкрити rebuild.lock для замка ({exc})", exit_code=4) from exc
+        with contextlib.ExitStack() as stack:
+            stack.push(lock)
+            if not lock.held:
+                raise CairnError(code, "інший процес перебудовує або мігрує це сховище; "
+                                       "повторіть, коли він завершиться", exit_code=4)
+            _trace("rebuild:acquire")
+            try:
+                yield
+            finally:
+                _trace("rebuild:release")
+
+    def migrate(self, *, allow: bool = True) -> dict:
         """Forward-only міграція проєкції: резервна копія -> перебудова.
 
         SQLite тут — ПРОЄКЦІЯ журналу, не джерело істини, тому коректна
         міграція це не ALTER, а відтворення з `ledger.jsonl`. Жодного
         рукописного ALTER немає й не мусить бути: вони додають другий шлях
         отримання тих самих даних, який ніхто не перевіряє.
+
+        Нову базу будують поруч і підміняють лише після перевірки
+        (`_rebuild_locked`), тож обрив лишає стару базу робочою.
         """
         state = self.schema_state()
         stored, reader = state["stored"], state["reader"]
         if stored is None or stored >= reader:
             return {"migrated": False, **state}
-        backup = None
-        if self.db_path.exists():
-            backup = self.db_path.with_suffix(f".v{stored}.bak")
-            shutil.copy2(self.db_path, backup)
-        _ENSURED.discard(str(self.db_path))
-        self.rebuild()
+        if not allow:
+            raise CairnError("migration_required",
+                             f"схема бази {stored} старіша за читач {reader}: потрібна міграція",
+                             exit_code=4, details=state)
+        with self._rebuild_lock("migration_in_progress"):
+            state = self.schema_state()                 # поки чекали, могли домігрувати
+            stored = state["stored"]
+            if stored is None or stored >= reader:
+                return {"migrated": False, **state}
+            backup = None
+            if self.db_path.exists():
+                backup = self.db_path.with_suffix(f".v{stored}.bak")
+                self._checkpoint(self.db_path)          # копіюємо базу разом із її WAL
+                shutil.copy2(self.db_path, backup)
+            self._rebuild_locked()
         con = self.connect()
         try:
             db_set_version(con, reader, self.now())
@@ -143,28 +265,48 @@ class Store:
         return {"migrated": True, "from": stored, "to": reader,
                 "backup": str(backup) if backup else None, "integrity": integrity}
 
+    def writer_lock(self) -> _WriterLock:
+        return _WriterLock(self.cairn / "runtime" / "ledger.lock")
+
     def mutate(self, fn, *, batch_ledger: bool = False):
-        con = self.connect()
-        try:
-            con.execute("BEGIN IMMEDIATE")
-            if batch_ledger:
-                if self._pending_ledger is not None:
-                    raise CairnError("nested_ledger_batch", "nested ledger batch")
-                self._pending_ledger = []
+        # Замок записувача — ДО зʼєднання: після підміни бази іншим процесом
+        # ми відкриваємо вже нову базу, а seq і prev_hash беремо з актуального стану.
+        with self.writer_lock():
+            con = self.connect()
             try:
-                result = fn(con)
-                if self._pending_ledger is not None:
-                    ledger.append_lines(ledger.ledger_path(self.root), self._pending_ledger)
-                con.execute("COMMIT")
-                return result
-            except Exception:
-                con.execute("ROLLBACK")
-                raise
-            finally:
+                con.execute("BEGIN IMMEDIATE")
                 if batch_ledger:
-                    self._pending_ledger = None
-        finally:
-            con.close()
+                    if self._pending_ledger is not None:
+                        raise CairnError("nested_ledger_batch", "nested ledger batch")
+                    self._pending_ledger = []
+                    self._pending_materialize = []
+                try:
+                    # Журнал міг вирости (чужий запис, перебудова): спершу хвіст, і
+                    # `ledger_diverged` ДО будь-якого запису.
+                    self._sync_in_txn(con)
+                    result = fn(con)
+                    if self._pending_ledger is not None:
+                        placed = ledger.append_lines(ledger.ledger_path(self.root), self._pending_ledger)
+                        if placed:
+                            self._advance_ledger_state(con, self._pending_ledger[-1], *placed)
+                        # Файли objects/ — лише ПІСЛЯ запису журналу: відкочений пакет не лишає
+                        # файлів для подій, яких у журналі немає.
+                        for event in self._pending_materialize or []:
+                            self.materialize(event)
+                    head = self._ledger_state(con)
+                    con.execute("COMMIT")
+                    self._known_head = self._head_stamp(head)
+                    return result
+                except Exception:
+                    self._known_head = None
+                    con.execute("ROLLBACK")
+                    raise
+                finally:
+                    if batch_ledger:
+                        self._pending_ledger = None
+                        self._pending_materialize = None
+            finally:
+                con.close()
 
     def read(self, sql: str, params: tuple = ()):
         con = self.connect()
@@ -187,9 +329,7 @@ class Store:
             ).fetchone()
             if prev:
                 return {"replayed": True, **_event_from_row(prev)}
-        last = con.execute("SELECT seq, chain_hash FROM events ORDER BY seq DESC LIMIT 1").fetchone()
-        seq = 1 if last is None else int(last["seq"]) + 1
-        prev_hash = "0" * 64 if last is None else last["chain_hash"]
+        seq, prev_hash = self._next_position(con)
         stamp = self.now()
         event_id = prefixed("evt")
         phash = payload_hash(payload)
@@ -213,7 +353,8 @@ class Store:
         chash = chain_hash(prev_hash, seq, event_id, event_type, phash, event)
         event["chain_hash"] = chash
         if self._pending_ledger is None:
-            ledger.append_line(ledger.ledger_path(self.root), event)
+            offset, length = ledger.append_line(ledger.ledger_path(self.root), event)
+            self._advance_ledger_state(con, event, offset, offset, length)
         else:
             self._pending_ledger.append(event)
         con.execute(
@@ -229,9 +370,41 @@ class Store:
             ),
         )
         projections.apply(con, event)
-        self.materialize(event)
+        if self._pending_ledger is None:
+            self.materialize(event)                 # рядок уже в журналі
+        else:
+            self._pending_materialize.append(event)  # після `append_lines`, у `mutate`
         event["replayed"] = False
         return event
+
+    def _head_stamp(self, head: dict | None) -> tuple | None:
+        """Відбиток журналу одразу після нашого запису; None, якщо ще хтось дописав."""
+        if not head:
+            return None
+        try:
+            stat = ledger.ledger_path(self.root).stat()
+        except OSError:
+            return None
+        if stat.st_size != head["size"]:
+            return None
+        return (head["size"], head["last_chain_hash"], stat.st_mtime_ns)
+
+    def _next_position(self, con) -> tuple[int, str]:
+        """(seq, prev_hash) нової події без скану `events`.
+
+        `events.seq` не має індексу: `ORDER BY seq DESC LIMIT 1` читав таблицю з
+        тілами подій (0,63 с із 2,2 с замка на справжніх даних). Голову ланцюжка
+        вже тримає `ledger_state`, а `mutate` звіряє його з журналом у ТІЙ САМІЙ
+        транзакції; події цього ж пакета ще не в `ledger_state`, тож беремо їх з черги.
+        """
+        if self._pending_ledger:
+            tail = self._pending_ledger[-1]
+            return int(tail["seq"]) + 1, tail["chain_hash"]
+        state = self._ledger_state(con)
+        if state is not None:
+            return state["last_seq"] + 1, state["last_chain_hash"] or "0" * 64
+        last = con.execute("SELECT seq, chain_hash FROM events ORDER BY seq DESC LIMIT 1").fetchone()
+        return (1, "0" * 64) if last is None else (int(last["seq"]) + 1, last["chain_hash"])
 
     def materialize(self, event: dict) -> None:
         kind = event["event_type"]
@@ -245,69 +418,433 @@ class Store:
         }.get(kind)
         if not folder or "id" not in payload:
             return
-        dest = self.cairn / "objects" / folder
+        dest = self.objects_dir / folder
         dest.mkdir(parents=True, exist_ok=True)
         (dest / f"{payload['id']}.json").write_text(
             json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n"
         )
 
-    def reconcile(self) -> dict:
-        events = ledger.read_events(ledger.ledger_path(self.root))
-        con = self.connect()
-        applied = 0
+    @staticmethod
+    def _ledger_state(con) -> dict | None:
+        row = con.execute("SELECT * FROM ledger_state WHERE id = 1").fetchone()
+        return dict(row) if row else None
+
+    @staticmethod
+    def _advance_ledger_state(con, event: dict, first_offset: int, last_offset: int,
+                              last_length: int) -> None:
+        """Свідок журналу слідує за записом у ТІЙ САМІЙ транзакції, що й `events`.
+
+        Якщо перед нашим рядком у журналі є байти, яких свідок не бачив, його
+        не просуваємо: наступне відкриття докладе їх як хвіст або відмовить.
+        """
+        row = con.execute("SELECT size FROM ledger_state WHERE id = 1").fetchone()
+        if first_offset != 0 and (row is None or int(row["size"]) != first_offset):
+            return
+        con.execute(
+            "INSERT OR REPLACE INTO ledger_state(id, size, last_seq, last_chain_hash, "
+            "last_offset, last_length) VALUES (1, ?, ?, ?, ?, ?)",
+            (last_offset + last_length, int(event["seq"]), event["chain_hash"],
+             last_offset, last_length))
+
+    @staticmethod
+    def _diverged(why: str) -> CairnError:
+        return CairnError(
+            "ledger_diverged",
+            f"журнал не збігається з тим, що застосовано в базі: {why}. "
+            "Якщо журнал змінено навмисно (git pull, відновлення), виконайте project rebuild",
+            exit_code=4)
+
+    def _check_ledger_head(self, path: Path, state: dict, size: int) -> None:
+        """Журнал не коротший за записаний, а його записаний останній рядок той самий."""
+        if size < state["size"]:
+            raise self._diverged(f"журнал {size} Б, а застосовано {state['size']} Б")
+        if not state["last_length"]:
+            return
+        if size == state["size"] and self._known_head is not None:
+            # Цей рядок щойно записали ми. Повторне читання файла коштує ~5 мс на
+            # Windows, тож, поки розмір І час зміни такі, як після нашого запису,
+            # вважаємо рядок тим самим (підміну збереженням mtime такий захист не бачить).
+            if (self._known_head[:2] == (state["size"], state["last_chain_hash"])
+                    and path.stat().st_mtime_ns == self._known_head[2]):
+                return
+        raw = ledger.read_line_at(path, state["last_offset"], state["last_length"])
         try:
-            con.execute("BEGIN IMMEDIATE")
-            have = {row[0] for row in con.execute("SELECT event_id FROM events")}
-            for ev in events:
-                if ev["event_id"] in have:
-                    continue
-                con.execute(
-                    """INSERT OR IGNORE INTO events(
-                        event_id, seq, event_type, aggregate_id, actor_json, occurred_at, recorded_at,
-                        causation_id, correlation_id, idempotency_key, payload_json, payload_hash,
-                        prev_hash, chain_hash)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        ev["event_id"], int(ev["seq"]), ev["event_type"], ev.get("aggregate_id"),
-                        canonical(ev.get("actor") or {}), ev["occurred_at"], ev["recorded_at"],
-                        ev.get("causation_id"), ev.get("correlation_id"), ev.get("idempotency_key"),
-                        canonical(ev.get("payload") or {}), ev["payload_hash"], ev["prev_hash"], ev["chain_hash"],
-                    ),
-                )
-                projections.apply(con, ev)
-                self.materialize(ev)
-                applied += 1
-            # Repository paths are device-local. A restored store inside the
-            # same Git repository must point at this checkout, not its source PC.
-            if (self.root / ".git").exists():
-                from .code import git
+            head = json.loads(raw)
+        except ValueError:
+            head = None
+        if (not isinstance(head, dict) or head.get("chain_hash") != state["last_chain_hash"]
+                or head.get("seq") != state["last_seq"]):
+            raise self._diverged(f"останній застосований рядок (seq {state['last_seq']}) інший")
+        # Рядок міг бути переписаний із тим самим chain_hash: перераховуємо хеші з його вмісту.
+        problem = self._chain_problem(head, str(head.get("prev_hash")), int(head["seq"]) - 1)
+        if problem:
+            raise self._diverged(f"останній застосований рядок пошкоджено: {problem}")
+
+    def _apply_ledger_event(self, con, ev: dict) -> None:
+        con.execute(
+            """INSERT OR IGNORE INTO events(
+                event_id, seq, event_type, aggregate_id, actor_json, occurred_at, recorded_at,
+                causation_id, correlation_id, idempotency_key, payload_json, payload_hash,
+                prev_hash, chain_hash)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                ev["event_id"], int(ev["seq"]), ev["event_type"], ev.get("aggregate_id"),
+                canonical(ev.get("actor") or {}), ev["occurred_at"], ev["recorded_at"],
+                ev.get("causation_id"), ev.get("correlation_id"), ev.get("idempotency_key"),
+                canonical(ev.get("payload") or {}), ev["payload_hash"], ev["prev_hash"], ev["chain_hash"],
+            ),
+        )
+        projections.apply(con, ev)
+        self.materialize(ev)
+
+    def _repo_path_fix(self, con) -> dict | None:
+        """Тотожність репозиторію, якщо шлях у базі інший (інакше None).
+
+        Repository paths are device-local. A restored store inside the
+        same Git repository must point at this checkout, not its source PC.
+        """
+        if not (self.root / ".git").exists():
+            return None
+        rows = con.execute("SELECT id, path FROM repositories").fetchall()
+        if not rows:
+            return None
+        from .code import git
+        try:
+            identity = git.identity(self.root)
+        except (CairnError, OSError):
+            return None
+        if identity and any(r["id"] == identity["id"] and r["path"] != identity["path"] for r in rows):
+            return identity
+        return None
+
+    @staticmethod
+    def _set_repo_path(con, identity: dict | None) -> None:
+        if identity:
+            con.execute("UPDATE repositories SET path = ? WHERE id = ?",
+                        (identity["path"], identity["id"]))
+
+    @staticmethod
+    def _write_ledger_state(con, size: int, last: tuple | None) -> None:
+        if last is None:
+            row = (0, 0, "", 0, 0)
+        else:
+            ev, offset, length = last
+            row = (size, int(ev["seq"]), ev["chain_hash"], offset, length)
+        con.execute(
+            "INSERT OR REPLACE INTO ledger_state(id, size, last_seq, last_chain_hash, "
+            "last_offset, last_length) VALUES (1, ?, ?, ?, ?, ?)", row)
+
+    def _chain_problem(self, ev: dict, prev_hash: str, prev_seq: int) -> str | None:
+        """Подія стикується з попередньою і сама цілісна (як `ledger.verify_events`)."""
+        eid = ev.get("event_id")
+        if int(ev.get("seq") or 0) != prev_seq + 1:
+            return f"{eid}: seq {ev.get('seq')} замість {prev_seq + 1}"
+        phash = sha256_text(canonical(ev.get("payload")))
+        if phash != ev.get("payload_hash"):
+            return f"{eid}: payload_hash не збігається"
+        expected = chain_hash(prev_hash, int(ev["seq"]), eid, ev.get("event_type", ""), phash, ev)
+        if ev.get("prev_hash") != prev_hash or ev.get("chain_hash") != expected:
+            return f"{eid}: розрив ланцюжка (seq {ev.get('seq')})"
+        return None
+
+    def reconcile(self) -> dict:
+        """Звірка бази з журналом. Нічого нового в журналі — жодних замків на запис."""
+        path = ledger.ledger_path(self.root)
+        con = self.connect()
+        try:
+            state = self._ledger_state(con)
+            if state is not None:
+                size = path.stat().st_size if path.exists() else 0
+                self._check_ledger_head(path, state, size)
+                if size == state["size"]:
+                    self._repo_path_apply(con)
+                    return {"applied": 0, "ledger": state["last_seq"]}
+            with (contextlib.nullcontext() if self._build_phase else self.writer_lock()):
+                con.execute("BEGIN IMMEDIATE")      # поза try: помилка замка не маскується ROLLBACK-ом
                 try:
-                    identity = git.identity(self.root)
-                except (CairnError, OSError):
-                    identity = None
-                if identity:
-                    con.execute("UPDATE repositories SET path = ? WHERE id = ?",
-                                (identity["path"], identity["id"]))
-            con.execute("COMMIT")
-        except Exception:
-            con.execute("ROLLBACK")
-            raise
+                    applied = self._sync_in_txn(con)
+                    self._set_repo_path(con, self._repo_path_fix(con))
+                    con.execute("COMMIT")
+                except Exception:
+                    con.execute("ROLLBACK")
+                    raise
+            return {"applied": applied, "ledger": self._ledger_state(con)["last_seq"]}
         finally:
             con.close()
-        return {"applied": applied, "ledger": len(events)}
+
+    def _repo_path_apply(self, con) -> None:
+        fix = self._repo_path_fix(con)
+        if not fix:
+            return
+        with (contextlib.nullcontext() if self._build_phase else self.writer_lock()):
+            con.execute("BEGIN IMMEDIATE")
+            try:
+                self._set_repo_path(con, fix)
+                con.execute("COMMIT")
+            except Exception:
+                con.execute("ROLLBACK")
+                raise
+
+    def _sync_in_txn(self, con) -> int:
+        """Догнати базу до журналу всередині ВЖЕ відкритої транзакції запису."""
+        path = ledger.ledger_path(self.root)
+        size = path.stat().st_size if path.exists() else 0
+        state = self._ledger_state(con)
+        if state is None:                        # стара база без свідка: повний прохід
+            return self._full_in_txn(con, path, size)
+        self._check_ledger_head(path, state, size)
+        if size == state["size"]:
+            return 0
+        return self._tail_in_txn(con, path, state, size)
+
+    def _full_in_txn(self, con, path: Path, size: int) -> int:
+        have = {row[0] for row in con.execute("SELECT event_id FROM events")}
+        applied = 0
+        last = None
+        prev_hash, prev_seq = "0" * 64, 0
+        # Без замка писар може дописувати просто зараз: беремо лише повні рядки
+        # в межах `size`, а свідка ставимо на кінець останнього з них.
+        events = ledger.iter_events(path, 0, size if self._build_phase else None)
+        for ev, offset, length in events:
+            if self._verify_chain:
+                problem = self._chain_problem(ev, prev_hash, prev_seq)
+                if problem:
+                    raise CairnError("ledger_broken", f"журнал не проходить перевірку ланцюжка: {problem}",
+                                     exit_code=4)
+                prev_hash, prev_seq = ev["chain_hash"], int(ev["seq"])
+            last = (ev, offset, length)
+            if ev["event_id"] in have:
+                continue
+            self._apply_ledger_event(con, ev)
+            applied += 1
+        if self._build_phase:
+            size = last[1] + last[2] if last else 0
+        self._write_ledger_state(con, size, last)
+        return applied
+
+    def _tail_in_txn(self, con, path: Path, state: dict, size: int) -> int:
+        prev_hash = state["last_chain_hash"] or "0" * 64
+        prev_seq = state["last_seq"]
+        applied = 0
+        last = None
+        for ev, offset, length in ledger.iter_events(path, state["size"]):
+            problem = self._chain_problem(ev, prev_hash, prev_seq)
+            if problem:
+                raise self._diverged(f"хвіст не стикується з ланцюжком: {problem}")
+            prev_hash, prev_seq = ev["chain_hash"], int(ev["seq"])
+            last = (ev, offset, length)
+            if con.execute("SELECT 1 FROM events WHERE event_id = ?", (ev["event_id"],)).fetchone():
+                continue
+            self._apply_ledger_event(con, ev)
+            applied += 1
+        if last is not None:
+            self._write_ledger_state(con, size, last)
+        return applied
+
+    #: Скільки пробувати підмінити базу, поки її тримає читач (Windows), секунд.
+    SWAP_RETRY_SECONDS = 10.0
 
     def rebuild(self) -> dict:
-        """Видаляє проєкцію і відтворює її з журналу."""
-        _ENSURED.discard(str(self.db_path))
-        for suffix in ("", "-wal", "-shm"):
-            path = Path(str(self.db_path) + suffix)
-            if path.exists():
-                path.unlink()
-        objects = self.cairn / "objects"
-        if objects.exists():
-            shutil.rmtree(objects)
-        objects.mkdir(parents=True, exist_ok=True)
-        return self.reconcile()
+        """Відтворює проєкцію з журналу. Стара база лишається, доки нова не готова."""
+        with self._rebuild_lock("rebuild_in_progress"):
+            return self._rebuild_locked()
+
+    @staticmethod
+    def _checkpoint(path: Path) -> None:
+        """Перенести WAL у файл бази й обнулити його. Найкраща спроба."""
+        try:
+            con = connect(path)
+            try:
+                con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            finally:
+                con.close()
+        except sqlite3.Error:
+            pass
+
+    def _rebuild_locked(self) -> dict:
+        """Нова база й objects/ будуються поруч (`*.new`) і підміняються після успіху.
+
+        Раніше стару базу й objects/ видаляли ДО відтворення: обрив (світло,
+        kill, виняток у проєкції) лишав сховище без бази. Тепер обрив лишає
+        стару пару цілою, а недобудовані `*.new` прибирає наступна перебудова.
+
+        Довга побудова йде БЕЗ замка записувача (інші процеси пишуть далі);
+        замок береться лише для останньої фази: докласти хвіст, що зʼявився за
+        цей час, і підмінити базу. Побудова перевіряє ланцюжок хешів.
+        """
+        db = self.db_path
+        new_db = db.with_name(db.name + ".new")
+        new_objects = self.cairn / "objects.new"
+        old_objects = self.cairn / "objects.old"
+        self.finish_objects_swap(have_rebuild_lock=True)
+        self._drop_leftovers(new_db, new_objects, old_objects)
+        _ENSURED.discard(str(db))
+        worker = Store(self.root)
+        worker.db_path, worker.objects_dir = new_db, new_objects
+        worker._build_phase, worker._verify_chain = True, True
+        if hasattr(self, "_clock"):
+            worker._clock = self._clock
+        self._rebuild_worker = worker
+        self._rebuild_token = random.randrange(1, 2**31 - 1)
+        try:
+            new_objects.mkdir(parents=True)
+            result = worker.reconcile()
+            con = connect(new_db)
+            try:
+                integrity = con.execute("PRAGMA integrity_check").fetchone()[0]
+            finally:
+                con.close()
+            if integrity != "ok":
+                raise CairnError("rebuild_integrity", f"integrity_check нової бази: {integrity}",
+                                 exit_code=4)
+        except BaseException:
+            _ENSURED.discard(str(new_db))
+            self._drop_leftovers(new_db, new_objects, old_objects)
+            raise
+        self._db_swapped = False
+        try:
+            self._swap_in(new_db, new_objects, old_objects)
+        except BaseException:
+            if not self._db_swapped:                 # після підміни бази objects.new ще потрібне
+                _ENSURED.discard(str(new_db))
+                self._drop_leftovers(new_db, new_objects, old_objects)
+            raise
+        return result
+
+    def _drop_leftovers(self, new_db: Path, new_objects: Path, old_objects: Path) -> None:
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            Path(str(new_db) + suffix).unlink(missing_ok=True)
+        shutil.rmtree(new_objects, ignore_errors=True)
+        if old_objects.exists():
+            if self.objects_dir.exists():
+                shutil.rmtree(old_objects, ignore_errors=True)
+            else:                                   # обрив між двома перейменуваннями
+                os.replace(old_objects, self.objects_dir)
+
+    def _swap_in(self, new_db: Path, new_objects: Path, old_objects: Path) -> None:
+        deadline = time.monotonic() + self.SWAP_RETRY_SECONDS
+        while True:
+            try:
+                with self.writer_lock():             # лише на одну коротку спробу
+                    self._swap_attempt(new_db, new_objects, old_objects)
+                return
+            except _SwapBusy as busy:
+                if time.monotonic() >= deadline:
+                    _ENSURED.discard(str(new_db))
+                    self._drop_leftovers(new_db, new_objects, old_objects)
+                    raise CairnError("rebuild_swap_failed",
+                                     f"не вдалося підмінити базу за {self.SWAP_RETRY_SECONDS:g} с "
+                                     f"({busy}); стару базу й objects/ збережено",
+                                     exit_code=4, details={"error": str(busy)}) from busy
+                time.sleep(0.2)
+
+    def _swap_attempt(self, new_db: Path, new_objects: Path, old_objects: Path) -> None:
+        """Під замком записувача: ніщо не дописується між хвостом і підміною."""
+        db = self.db_path
+        worker = self._rebuild_worker
+        marker = self.cairn / "objects.swap"
+        worker._build_phase = False                 # замок записувача вже наш (повторний вхід)
+        worker.reconcile()                          # хвіст, що зʼявився за час побудови
+        path = ledger.ledger_path(self.root)
+        con = connect(new_db)
+        try:
+            state = self._ledger_state(con)
+            if (state["size"] if state else 0) != (path.stat().st_size if path.exists() else 0):
+                raise self._diverged("нова база не догнала журнал перед підміною")
+            con.execute(f"PRAGMA user_version = {int(self._rebuild_token)}")
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            con.execute("PRAGMA journal_mode=DELETE")         # один файл без -wal/-shm
+        finally:
+            con.close()
+        _ENSURED.discard(str(new_db))
+        if db.exists():
+            self._checkpoint(db)
+            wal = Path(str(db) + "-wal")
+            if wal.exists() and wal.stat().st_size:
+                raise _SwapBusy("у старої бази лишився неперенесений WAL: її тримає читач")
+        # Позначка про намір підміни: за нею відкриття добудує objects/, якщо
+        # процес загине між двома перейменуваннями.
+        marker.write_text(json.dumps({"token": self._rebuild_token, "size": state["size"]}),
+                          encoding="utf-8")
+        try:
+            os.replace(new_db, db)
+        except OSError as exc:
+            marker.unlink(missing_ok=True)
+            raise _SwapBusy(str(exc)) from exc
+        self._db_swapped = True
+        _ENSURED.discard(str(db))
+        # WAL і SHM належать СТАРОМУ файлу: нова база не мусить їх успадкувати.
+        for suffix in ("-wal", "-shm"):
+            Path(str(db) + suffix).unlink(missing_ok=True)
+        self._swap_objects(new_objects, old_objects)
+        marker.unlink(missing_ok=True)
+
+    def _swap_objects(self, new_objects: Path, old_objects: Path) -> None:
+        try:
+            if self.objects_dir.exists():
+                os.replace(self.objects_dir, old_objects)
+            os.replace(new_objects, self.objects_dir)
+        except OSError as exc:
+            raise CairnError("rebuild_swap_failed",
+                             f"базу підмінено, але objects/ — ні ({exc}); наступне відкриття "
+                             "це доведе, або повторіть project rebuild", exit_code=4,
+                             details={"error": str(exc)}) from exc
+        shutil.rmtree(old_objects, ignore_errors=True)
+
+    def finish_objects_swap(self, *, have_rebuild_lock: bool = False) -> None:
+        """Довести до кінця підміну objects/, перервану між двома перейменуваннями.
+
+        Звичайний випадок коштує два `stat` і жодного замка. Якщо перебудова йде
+        в іншому процесі (його замок зайнятий) — нічого не чіпаємо.
+        """
+        marker = self.cairn / "objects.swap"
+        old_objects = self.cairn / "objects.old"
+        if not marker.exists() and (self.objects_dir.exists() or not old_objects.exists()):
+            return
+        if have_rebuild_lock:
+            self._finish_locked(marker, old_objects)
+            return
+        from .zones import _NonBlockingLock
+        lock = _NonBlockingLock(self.cairn / "runtime" / "rebuild.lock")
+        try:
+            lock.__enter__()
+        except OSError:
+            return                                   # замок недоступний: нічого не чіпаємо
+        with contextlib.ExitStack() as stack:
+            stack.push(lock)
+            if lock.held:
+                self._finish_locked(marker, old_objects)
+
+    def _finish_locked(self, marker: Path, old_objects: Path) -> None:
+        new_objects = self.cairn / "objects.new"
+        with self.writer_lock():
+            try:
+                data = json.loads(marker.read_text(encoding="utf-8")) if marker.exists() else None
+            except (OSError, ValueError):
+                data = None
+            if data is not None:
+                con = self.connect()
+                try:
+                    live = con.execute("PRAGMA user_version").fetchone()[0]
+                finally:
+                    con.close()
+                if live == data.get("token"):         # базу вже підмінено: добудовуємо objects/
+                    if new_objects.exists():
+                        worker = Store(self.root)
+                        worker.objects_dir = new_objects
+                        for ev, _offset, _length in ledger.iter_events(
+                                ledger.ledger_path(self.root), int(data.get("size") or 0)):
+                            worker.materialize(ev)    # події, дописані після підміни
+                        self._swap_objects(new_objects, old_objects)
+                    marker.unlink(missing_ok=True)
+                else:                                 # підміна бази не відбулась: позначка застаріла
+                    marker.unlink(missing_ok=True)
+            elif marker.exists():
+                marker.unlink(missing_ok=True)
+            if not self.objects_dir.exists() and old_objects.exists():
+                os.replace(old_objects, self.objects_dir)
+            elif old_objects.exists():
+                shutil.rmtree(old_objects, ignore_errors=True)
 
     def config_value(self, key: str, cli_value=None) -> dict:
         if key not in DEFAULTS:

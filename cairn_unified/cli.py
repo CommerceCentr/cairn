@@ -238,11 +238,14 @@ def dispatch(args, actor: dict):
     if group == "federation" and cmd == "restore":
         from . import federation
         return federation.restore_bundle(federation.load_bundle(args.path), args.target, actor)
+    if group == "project" and cmd == "rebuild":
+        # Без Store.open: розбіжне сховище (`ledger_diverged`) мусить мати вихід.
+        store = Store(root)
+        store.manifest()
+        return store.rebuild()
     store = Store.open(root)
 
     if group == "project":
-        if cmd == "rebuild":
-            return store.rebuild()
         if cmd == "config":
             return store.config_value(args.key)
 

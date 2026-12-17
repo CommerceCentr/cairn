@@ -173,7 +173,8 @@ CREATE TABLE IF NOT EXISTS code_symbols (
     revision TEXT NOT NULL,
     path TEXT NOT NULL,
     span_json TEXT NOT NULL,
-    precision TEXT NOT NULL
+    precision TEXT NOT NULL,
+    own_revision INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_symbols_key ON code_symbols(repo_id, stable_key);
 CREATE INDEX IF NOT EXISTS idx_symbols_path ON code_symbols(repo_id, path);
@@ -289,8 +290,21 @@ CREATE TABLE IF NOT EXISTS context_packages (
     payload_json TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+-- Свідок журналу: що вже застосовано. Перевіряє `Store.reconcile` без читання
+-- журналу цілком; не джерело істини (її тримає ledger.jsonl).
+CREATE TABLE IF NOT EXISTS ledger_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    size INTEGER NOT NULL,
+    last_seq INTEGER NOT NULL,
+    last_chain_hash TEXT NOT NULL,
+    last_offset INTEGER NOT NULL,
+    last_length INTEGER NOT NULL
+);
+-- id — адреса рядка в search_fts. Явний INTEGER PRIMARY KEY, бо неявний rowid
+-- таблиці з TEXT-ключем VACUUM має право переномерувати.
 CREATE TABLE IF NOT EXISTS search_fallback (
-    object_id TEXT PRIMARY KEY,
+    id INTEGER PRIMARY KEY,
+    object_id TEXT NOT NULL UNIQUE,
     title TEXT,
     body TEXT
 );

@@ -118,12 +118,32 @@ def canonical_events(repo: Path, diffs: list[str], session_id: str,
     return events
 
 
+def _log_line(root: Path, text: str) -> None:
+    runtime = Path(root) / ".cairn" / "runtime"
+    try:
+        runtime.mkdir(parents=True, exist_ok=True)
+        with (runtime / LOG).open("a", encoding="utf-8") as fh:
+            fh.write(time.strftime("%Y-%m-%dT%H:%M:%S") + " " + text + "\n")
+    except OSError:
+        pass
+
+
 def run(root: Path, repo: Path, session_id: str) -> dict:
     from cairn_unified import compaction_link
     from cairn_unified.code import git as gitmod
+    from cairn_unified.errors import CairnError
     from cairn_unified.store import Store
 
-    store = Store.open(root)
+    try:
+        # Хук не мігрує: перебудова триває хвилини, а хук має відповісти за
+        # секунди. Міграцію робить людина або інший інструмент.
+        store = Store.open(root, migrate=False)
+    except CairnError as exc:
+        if exc.code != "migration_required":
+            raise
+        # Зріз НЕ просуваємо: правки цього виклику піймає наступний запуск.
+        _log_line(root, "migration_required: " + exc.message)
+        return {"changed": 0, "linked": 0, "reason": "migration_required"}
     repo_id = gitmod.identity(repo)["id"]
     runtime = Path(root) / ".cairn" / "runtime"
     snapshot = load_snapshot(runtime)

@@ -348,33 +348,74 @@ def revoke(store, *, object_id: str, actor: dict, reason: str) -> dict:
     return store.mutate(op)
 
 
-def _text_match(store, text: str) -> list[str]:
+def _visible_sql(as_of: str | None, known_at: str | None, active_only: bool) -> tuple[str, list]:
+    """Той самий відбір, що `_visible`, але в SQL: його застосовують ДО `LIMIT`.
+
+    Інакше сотні закритих символів, що збіглися з текстом, витісняли б чинні
+    з перших 500 рядків, і фільтр у Python діставав порожнечу.
+    """
+    def has(column: str) -> str:               # `row.get(x)` істинне: не NULL і не ''
+        return f"(o.{column} IS NOT NULL AND o.{column} <> '')"
+    parts: list[str] = []
+    params: list = []
+    if known_at:
+        parts.append(f"NOT ({has('recorded_at')} AND o.recorded_at > ?)")
+        params.append(known_at)
+    if as_of:
+        parts.append(f"NOT ({has('valid_from')} AND o.valid_from > ?)")
+        parts.append(f"NOT ({has('valid_until')} AND o.valid_until <= ?)")
+        params += [as_of, as_of]
+    else:
+        if active_only:
+            parts.append(f"NOT {has('valid_until')}")
+            parts.append("o.lifecycle_state NOT IN ('superseded', 'revoked', 'rejected')")
+    return (" AND ".join(parts) or "1=1"), params
+
+
+def _text_match(store, text: str, *, object_type: str | None = None, trust: str | None = None,
+                as_of: str | None = None, known_at: str | None = None,
+                active_only: bool = True) -> list[str]:
     """Пошук за текстом через FTS5, із запасом на збірки без нього.
 
     Таблиця `search_fts` ЗАПОВНЮВАЛАСЬ і ніколи не читалася: пошук робив
     підрядкове порівняння в Python, яке до того ж не розрізняє код від
     коментаря. `has_fts()` каже, чи є FTS у цій збірці SQLite; якщо немає,
     працює `search_fallback` — той самий підрядок, але хоча б в SQL.
+
+    Тип, довіра й видимість відбираються в SQL до `LIMIT 500`; рядки індексу
+    закритих обʼєктів лишаються — вони потрібні для `as_of`.
     """
     needle = (text or "").strip()
     if not needle:
         return []
+    vis, vparams = _visible_sql(as_of, known_at, active_only)
+    where = [vis]
+    params: list = list(vparams)
+    if object_type:
+        where.append("o.object_type = ?")
+        params.append(object_type)
+    if trust:
+        where.append("o.trust_class = ?")
+        params.append(trust)
+    extra = " AND ".join(where)
     con = store.connect()
     try:
         if has_fts(con):
             # `MATCH` із префіксом: користувач пише слово, не FTS-синтаксис.
             escaped = needle.replace('"', " ")
             rows = con.execute(
-                'SELECT object_id FROM search_fts WHERE search_fts MATCH ? LIMIT 500',
-                (f'"{escaped}"*',),
+                "SELECT search_fts.object_id FROM search_fts JOIN objects o "
+                "ON o.id = search_fts.object_id "
+                f"WHERE search_fts MATCH ? AND {extra} LIMIT 500",
+                (f'"{escaped}"*', *params),
             ).fetchall()
             if rows:
                 return [row["object_id"] for row in rows]
         like = f"%{needle.lower()}%"
         rows = con.execute(
-            "SELECT object_id FROM search_fallback "
-            "WHERE lower(title) LIKE ? OR lower(body) LIKE ? LIMIT 500",
-            (like, like),
+            "SELECT f.object_id FROM search_fallback f JOIN objects o ON o.id = f.object_id "
+            f"WHERE (lower(f.title) LIKE ? OR lower(f.body) LIKE ?) AND {extra} LIMIT 500",
+            (like, like, *params),
         ).fetchall()
         return [row["object_id"] for row in rows]
     finally:
@@ -397,7 +438,8 @@ def query(store, *, object_type: str | None = None, trust: str | None = None,
     if trust:
         sql.append("AND trust_class = ?")
         params.append(trust)
-    ids = _text_match(store, text) if text else None
+    ids = (_text_match(store, text, object_type=object_type, trust=trust, as_of=as_of,
+                       known_at=known_at, active_only=active_only) if text else None)
     if ids is not None:
         if not ids:
             objects = []
