@@ -18,7 +18,7 @@ from .db import connect, ensure, set_version as db_set_version, stored_version a
 from .errors import CairnError
 from .ledger import chain_hash
 from .ontology import DB_SCHEMA_VERSION, DEFAULTS, RESERVED_SURFACES, SCHEMA_VERSION
-from .redact import redact_value, secret_hits
+from .redact import redact_value, secret_hits_line
 
 
 INIT_FOLDERS = (
@@ -1084,8 +1084,9 @@ class Store:
             mismatched: list[str] = []
             applied = [0]
 
-            def visit(ev: dict, offset: int, length: int) -> None:
-                secrets.extend(secret_hits(ev.get("payload")))
+            def visit(ev: dict, offset: int, length: int, raw: bytes) -> None:
+                # Чистий за літералами рядок не обходимо: той самий вирок, у рази швидше.
+                secrets.extend(secret_hits_line(raw, ev.get("payload")))
                 if offset >= applied_to:
                     return                      # ще не застосовано: відкриття докладе
                 applied[0] += 1
@@ -1100,7 +1101,8 @@ class Store:
             chain = None
             if not any(item["name"] == "doctor_mark" for item in checks):
                 try:
-                    chain = ledger.scan(path, start, prev_hash, prev_seq, limit=size, visit=visit)
+                    chain = ledger.scan(path, start, prev_hash, prev_seq, limit=size, visit=visit,
+                                         raw=True)
                 except CairnError as exc:
                     add("ledger_chain", False, exc.message)
             if chain is not None:

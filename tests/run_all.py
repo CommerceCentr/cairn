@@ -41,6 +41,7 @@ SCRIPTS = (
     # повний за замовчуванням у CLI; одна перевірка на синхронізацію.
     "test_unified_doctor_tiers.py",
     "test_unified_event_bodies.py",
+    "test_unified_secret_scan.py",
     "verify_was_rationale.py",
     "verify_auto_gate.py",
     "verify_causal_history.py",

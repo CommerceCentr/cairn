@@ -128,3 +128,59 @@ def secret_hits(value) -> list[str]:
 
     walk(value)
     return found
+
+
+#: Для кожного шаблону — літерали (у нижньому регістрі ASCII), без жодного з
+#: яких він не може збігтися. Регістр знято, тож для шаблонів без `(?i)` це
+#: надмножина. Новий шаблон без запису тут — помилка імпорту, не тихий пропуск.
+SECRET_LITERALS: dict[str, tuple[bytes, ...]] = {
+    "ANTHROPIC_KEY": (b"sk-",),
+    "OPENAI_KEY": (b"sk-",),
+    "GITHUB_TOKEN": (b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_"),
+    "AWS_KEY": (b"akia",),
+    "GOOGLE_KEY": (b"aiza",),
+    "SLACK_TOKEN": (b"xox",),
+    "JWT": (b"eyj",),
+    "PRIVATE_KEY": (b"-----begin ",),
+    "BEARER": (b"bearer",),
+    "PASSWORD": (b"password", b"passwd", b"secret", b"apikey", b"api_key", b"api-key"),
+    "CONNSTR": (b"://",),
+}
+
+#: Не-ASCII символи, які `re.IGNORECASE` ототожнює з ASCII-літерою (İ ı ſ K).
+#: Їх не видно в `bytes.lower()`, тож рядок із ними йде повним обходом.
+#: Перелік не з памʼяті: тест перебирає всі кодові точки і звіряє його.
+FOLDS_TO_ASCII = frozenset("İıſK")
+
+#: Екранування JSON, за яким літера чи `/` не видні в байтах рядка, і нульовий
+#: байт: `json.loads` на байтах сам розпізнає UTF-16/32, а в них кожен ASCII-символ
+#: має байт 0; у JSON у UTF-8 сирого 0 бути не може (лише `\u0000`).
+_LINE_GUARDS = (b"\\u", b"\\/", b"\x00") + tuple(ch.encode("utf-8") for ch in sorted(FOLDS_TO_ASCII))
+_LINE_LITERALS = tuple(sorted({lit for lits in SECRET_LITERALS.values() for lit in lits}))
+
+_uncovered = {name for name, _rx in PATTERNS if name not in SKIP} ^ set(SECRET_LITERALS)
+if _uncovered:
+    raise RuntimeError(f"SECRET_LITERALS не відповідає PATTERNS: {sorted(_uncovered)}")
+
+
+def line_may_hold_secret(raw: bytes) -> bool:
+    """Чи може рядок журналу містити секрет. False — точно ні; True — треба обійти.
+
+    Збіг будь-якого шаблону містить один з його літералів; JSON у UTF-8 без
+    `\\u` і `\\/` пише ці символи як є, тож літерал видно в байтах рядка.
+    Інших кодувань (`json.loads` розпізнає UTF-16/32) без байта 0 не буває.
+    """
+    if any(guard in raw for guard in _LINE_GUARDS):
+        return True
+    low = raw.lower()
+    return any(lit in low for lit in _LINE_LITERALS)
+
+
+def secret_hits_line(raw: bytes, payload) -> list[str]:
+    """Те саме, що `secret_hits(payload)`, але без обходу чистого рядка.
+
+    `raw` — байти того самого рядка журналу, з якого розібрано `payload`.
+    Виміряно на журналі VEL: обхід брав ~175 с із ~177 с повного doctor,
+    бо подія індексу — десятки тисяч рядків по 11 шаблонів кожен.
+    """
+    return secret_hits(payload) if line_may_hold_secret(raw) else []

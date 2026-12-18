@@ -21,6 +21,12 @@ def iter_events(path: Path, start: int = 0, limit: int | None = None):
     читати лише повні рядки, що закінчуються в межах цього розміру: так
     побудова без замка не ковтає рядок, який писар допише просто зараз.
     """
+    for event, offset, length, _raw in _iter_raw(path, start, limit):
+        yield event, offset, length
+
+
+def _iter_raw(path: Path, start: int = 0, limit: int | None = None):
+    """Як `iter_events`, плюс байти рядка, з якого розібрано подію."""
     if not path.exists():
         return
     with path.open("rb") as fh:
@@ -36,7 +42,7 @@ def iter_events(path: Path, start: int = 0, limit: int | None = None):
                     event = json.loads(raw)
                 except ValueError as exc:     # JSONDecodeError і UnicodeDecodeError
                     raise CairnError("ledger_corrupt", f"рядок {line_no} не є JSON") from exc
-                yield event, offset, length
+                yield event, offset, length, raw
             offset += length
 
 
@@ -99,12 +105,12 @@ def verify(path: Path) -> dict:
 
 
 def scan(path: Path, start: int = 0, prev_hash: str = "0" * 64, prev_seq: int = 0,
-         limit: int | None = None, visit=None) -> dict:
+         limit: int | None = None, visit=None, raw: bool = False) -> dict:
     """Потокова перевірка ланцюжка від межі подій `start` за один прохід.
 
     Вирок той самий, що в `verify_events` (дубль id, `payload_hash`, ланцюжок,
     seq поспіль), але журнал не збирається в список: `visit(подія, зсув,
-    довжина)` бачить кожну подію, навіть після першої проблеми ланцюжка, щоб
+    довжина)` — з `raw=True` ще й байти рядка — бачить кожну подію, навіть після першої проблеми ланцюжка, щоб
     пошук секретів не залежав від того, де ланцюжок урвався. `limit` — як в
     `iter_events`: недописаний рядок писаря не читається. Дубль event_id
     видно лише в межах проходу; хвостовий прохід звіряє ідентичність із базою.
@@ -116,11 +122,14 @@ def scan(path: Path, start: int = 0, prev_hash: str = "0" * 64, prev_seq: int = 
     count = 0
     end = start
     last: tuple[int, int] | None = None
-    for ev, offset, length in iter_events(path, start, limit):
+    for ev, offset, length, line in _iter_raw(path, start, limit):
         count += 1
         end = offset + length
         if visit is not None:
-            visit(ev, offset, length)
+            if raw:
+                visit(ev, offset, length, line)
+            else:
+                visit(ev, offset, length)
         if problems:
             continue
         eid = ev.get("event_id")
