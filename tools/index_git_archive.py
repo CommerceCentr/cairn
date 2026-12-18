@@ -73,7 +73,7 @@ def _files(repo: Path, sha: str) -> tuple[list[dict], str]:
     return files, ""
 
 
-def run(root: Path, repo: Path) -> dict:
+def run(root: Path, repo: Path, *, doctor: bool = True) -> dict:
     start = time.perf_counter()
     store = Store.open(root)
     identity = git.identity(repo)
@@ -107,7 +107,8 @@ def run(root: Path, repo: Path) -> dict:
         if report["indexed"] % 100 == 0:
             print(f"git archive {report['indexed']}/{len(metadata)}", file=sys.stderr,
                   flush=True)
-    report["doctor_ok"] = store.doctor()["ok"]
+    if doctor:
+        report["doctor_ok"] = store.doctor()["ok"]
     report["elapsed_seconds"] = round(time.perf_counter() - start, 3)
     return report
 
@@ -119,7 +120,7 @@ def main() -> int:
     args = parser.parse_args()
     report = run(args.root.resolve(), args.repo.resolve())
     print(json.dumps(report, ensure_ascii=False, indent=2))
-    return 0 if report["doctor_ok"] else 1
+    return 0 if report.get("doctor_ok", True) else 1
 
 
 if __name__ == "__main__":

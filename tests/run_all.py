@@ -37,6 +37,9 @@ SCRIPTS = (
     # Єдиний писар: розвилка журналу навколо підміни бази, обрив між
     # перейменуваннями objects/, пошук із видимістю до LIMIT.
     "test_unified_writer_lock.py",
+    # Рівні doctor: швидкий хвіст після позначки, auto для синхронізації,
+    # повний за замовчуванням у CLI; одна перевірка на синхронізацію.
+    "test_unified_doctor_tiers.py",
     "verify_was_rationale.py",
     "verify_auto_gate.py",
     "verify_causal_history.py",

@@ -39,16 +39,22 @@ def main() -> int:
     report["nodes"] = nodes.index(
         store, repo_id, {"kind": "system", "id": "project-causality-sync"},
         historical=True, tracked_only=True)
-    report["git"] = index_git(root, repo)
+    # Кожен крок окремо doctor не кличе: одна перевірка `auto` наприкінці
+    # (повна — коли позначки немає або вона давніша за поріг).
+    report["git"] = index_git(root, repo, doctor=False)
     report["agent_sources"] = []
     for source_repo in sources:
         result = index_agents(root, source_repo, Path(opencode.default_db()), True,
-                              allowed_roots=sources)
+                              allowed_roots=sources, doctor=False)
         report["agent_sources"].append({"repo": str(source_repo), **result})
-    report["witnesses"] = link_evidence(root, repo, sources, True)
+    report["witnesses"] = link_evidence(root, repo, sources, True, doctor=False)
     report["change_notes"] = change_notes.sync(store, repo)
     report["witness_verification"] = verify_stored(store, repo, repo_id)
-    report["doctor_ok"] = store.doctor()["ok"]
+    health = store.doctor("full" if args.bundle else "auto")   # перед експортом — повна
+    report["doctor_ok"] = health["ok"]
+    report["doctor"] = {"level": health["level"], "scanned": health["scanned"],
+                        **({"escalated": health["escalated"]} if "escalated" in health else {}),
+                        "failed": [c["name"] for c in health["checks"] if not c["ok"]]}
     if args.bundle:
         report["zone_gate"] = require_exclusive_store(store, repo_id)
         bundle = export_bundle(store, path=args.bundle.resolve())

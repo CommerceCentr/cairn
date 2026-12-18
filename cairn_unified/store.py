@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 from . import ledger, projections
-from .canon import canonical, iso, payload_hash, prefixed, sha256_text, utcnow, write_json_atomic
+from .canon import canonical, iso, parse_iso, payload_hash, prefixed, sha256_text, utcnow, write_json_atomic
 from .db import connect, ensure, set_version as db_set_version, stored_version as db_stored_version
 from .errors import CairnError
 from .ledger import chain_hash
@@ -898,26 +898,166 @@ class Store:
             "shadowed": shadowed,
         }
 
-    def doctor(self) -> dict:
+    #: Рівні `doctor`. `full` — увесь журнал, `integrity_check`; `fast` — лише
+    #: хвіст після позначки «перевірено до»; `auto` — `fast`, але `full`, коли
+    #: позначки немає, вона недійсна або повна перевірка давніша за поріг.
+    DOCTOR_LEVELS = ("full", "fast", "auto")
+    #: Поріг для `auto`, днів; змінюється змінною середовища.
+    DOCTOR_FULL_DAYS = 7.0
+    DOCTOR_FULL_DAYS_ENV = "CAIRN_DOCTOR_FULL_DAYS"
+
+    @property
+    def doctor_mark_path(self) -> Path:
+        """Позначка «перевірено до»: локальна (runtime/), як і сама база."""
+        return self.cairn / "runtime" / "doctor.json"
+
+    def _doctor_mark(self) -> dict | None:
+        try:
+            mark = json.loads(self.doctor_mark_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return mark if isinstance(mark, dict) else None
+
+    def _mark_problem(self, path: Path, mark: dict, size: int) -> str | None:
+        """Позначка вказує на справжній рядок цього журналу (як `_check_ledger_head`)."""
+        try:
+            msize, offset, length = int(mark["size"]), int(mark["last_offset"]), int(mark["last_length"])
+            mseq, mhash = int(mark["last_seq"]), str(mark["last_chain_hash"])
+        except (KeyError, TypeError, ValueError):
+            return "позначка пошкоджена"
+        if msize == 0:
+            return None
+        if msize > size:
+            return f"журнал {size} Б коротший за перевірені {msize} Б"
+        if offset + length != msize or length <= 0:
+            return "позначка пошкоджена"
+        try:
+            head = json.loads(ledger.read_line_at(path, offset, length))
+        except (OSError, ValueError):
+            head = None
+        if (not isinstance(head, dict) or head.get("chain_hash") != mhash
+                or head.get("seq") != mseq):
+            return f"перевірений останнім рядок (seq {mseq}) інший"
+        problem = self._chain_problem(head, str(head.get("prev_hash")), mseq - 1)
+        return f"перевірений останнім рядок пошкоджено: {problem}" if problem else None
+
+    def _full_due(self, mark: dict | None, problem: str | None) -> str | None:
+        if mark is None:
+            return "позначки перевірки немає"
+        if problem:
+            return f"позначка недійсна: {problem}"
+        if not mark.get("full_at"):
+            return "повної перевірки ще не було"
+        try:
+            days = float(os.environ.get(self.DOCTOR_FULL_DAYS_ENV, self.DOCTOR_FULL_DAYS))
+        except ValueError:
+            days = self.DOCTOR_FULL_DAYS
+        try:
+            age = (self.clock() - parse_iso(str(mark["full_at"]))).total_seconds() / 86400
+        except ValueError:
+            return "позначка пошкоджена"
+        if age >= days:
+            return f"остання повна перевірка {mark['full_at']} (поріг {days:g} дн.)"
+        return None
+
+    def doctor(self, level: str = "full") -> dict:
+        """Перевірка сховища. Типово повна; хуки синхронізації беруть `auto`.
+
+        Межа `fast`: доводить цілість хвоста після позначки і що перевірений
+        останнім рядок той самий, але НЕ бачить переписаної середини журналу
+        тієї самої довжини і не сканує сторінок бази. Це ловить лише `full`.
+        """
+        if level not in self.DOCTOR_LEVELS:
+            raise CairnError("bad_level", f"рівень doctor: {', '.join(self.DOCTOR_LEVELS)}", exit_code=2)
+        path = ledger.ledger_path(self.root)
+        con = self.connect()
+        try:
+            # Спершу свідок, потім розмір: писар дописує журнал ДО коміту
+            # `ledger_state`, тож так розмір не менший за записаний свідком.
+            state = self._ledger_state(con)
+        except Exception:
+            con.close()
+            raise
+        size = path.stat().st_size if path.exists() else 0
+        mark = self._doctor_mark()
+        mark_problem = self._mark_problem(path, mark, size) if mark is not None else None
+        escalated = None
+        if level == "auto":
+            escalated = self._full_due(mark, mark_problem)
+            level = "full" if escalated else "fast"
+        full = level == "full"
         checks = []
 
         def add(name: str, ok: bool, detail: str):
             checks.append({"name": name, "ok": ok, "detail": detail})
 
         add("manifest", (self.cairn / "manifest.json").exists(), "manifest.json")
-        chain = ledger.verify(ledger.ledger_path(self.root))
-        add("ledger_chain", chain["ok"], f"подій {chain['count']}; {'; '.join(chain['problems'])}")
-        con = self.connect()
+        start, prev_hash, prev_seq = 0, "0" * 64, 0
+        if not full and mark is not None:
+            if mark_problem:
+                add("doctor_mark", False, f"{mark_problem}; потрібен повний project doctor")
+            else:
+                start, prev_hash, prev_seq = (int(mark["size"]), str(mark["last_chain_hash"]),
+                                              int(mark["last_seq"]))
+        scanned = {"from": start, "events": 0, "bytes": 0}
         try:
-            integrity = con.execute("PRAGMA integrity_check").fetchone()[0]
-            add("sqlite", integrity == "ok", str(integrity))
             version = con.execute("SELECT version FROM schema_meta").fetchone()
             add("schema", version is not None and int(version["version"]) == DB_SCHEMA_VERSION,
                 f"версія {version['version'] if version else 'немає'}")
-            secrets = []
-            for ev in ledger.read_events(ledger.ledger_path(self.root)):
+            if state is None:
+                add("ledger_state", True, "свідка журналу ще немає")
+            else:
+                try:
+                    self._check_ledger_head(path, state, size)
+                    add("ledger_state", True, f"застосовано {state['size']} Б із {size}")
+                except CairnError as exc:
+                    add("ledger_state", False, exc.message)
+            applied_to = int(state["size"]) if state else 0
+            secrets: list[str] = []
+            mismatched: list[str] = []
+            applied = [0]
+
+            def visit(ev: dict, offset: int, _length: int) -> None:
                 secrets.extend(secret_hits(ev.get("payload")))
-            add("secrets", not secrets, "чисто" if not secrets else ",".join(sorted(set(secrets))))
+                if offset >= applied_to:
+                    return                      # ще не застосовано: відкриття докладе
+                applied[0] += 1
+                row = con.execute("SELECT seq, chain_hash FROM events WHERE event_id = ?",
+                                  (ev.get("event_id"),)).fetchone()
+                if row is None or row["chain_hash"] != ev.get("chain_hash") \
+                        or row["seq"] != ev.get("seq"):
+                    mismatched.append(str(ev.get("event_id")))
+
+            chain = None
+            if not any(item["name"] == "doctor_mark" for item in checks):
+                try:
+                    chain = ledger.scan(path, start, prev_hash, prev_seq, limit=size, visit=visit)
+                except CairnError as exc:
+                    add("ledger_chain", False, exc.message)
+            if chain is not None:
+                scanned.update(events=chain["count"], bytes=chain["end"] - start)
+                where = "" if full else f"хвіст від байта {start}: "
+                add("ledger_chain", chain["ok"],
+                    f"{where}подій {chain['count']}; {'; '.join(chain['problems'])}")
+                add("secrets", not secrets, "чисто" if not secrets else ",".join(sorted(set(secrets))))
+                if state is not None:
+                    add("events_match", not mismatched,
+                        f"звірено з базою {applied[0]}" if not mismatched else
+                        f"у базі інакше або немає: {len(mismatched)} ({', '.join(mismatched[:5])})")
+                if full and state is not None and not mismatched:
+                    stored = con.execute("SELECT count(*) FROM events WHERE seq <= ?",
+                                         (int(state["last_seq"]),)).fetchone()[0]
+                    add("events_count", stored == applied[0],
+                        f"у базі {stored}, у журналі {applied[0]}")
+            orphans = con.execute(
+                "SELECT o.id FROM objects o WHERE o.object_type = 'symbol' AND o.valid_until IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM code_symbols c WHERE c.id = o.id) LIMIT 6").fetchall()
+            add("symbols", not orphans,
+                "чинні символи є в індексі" if not orphans else
+                "чинний символ поза code_symbols: " + ", ".join(row[0] for row in orphans[:5]))
+            if full:
+                integrity = con.execute("PRAGMA integrity_check").fetchone()[0]
+                add("sqlite", integrity == "ok", str(integrity))
         finally:
             con.close()
         repos = self.read("SELECT id, path, head FROM repositories")
@@ -928,10 +1068,48 @@ class Store:
                 exists = Path(repo["path"]).exists()
                 add(f"git:{repo['id'][:12]}", exists, repo["path"])
         ok = all(item["ok"] for item in checks)
-        return {
+        self._advance_doctor_mark(chain, checks, mark, full, start)
+        report = {
             # Поверхні, які існують у схемі, але нічим не заповнюються.
             # Без цього рядка читач дізнається про них лише з коду.
-            "reserved_surfaces": dict(RESERVED_SURFACES),"ok": ok, "checks": checks, "schema_version": SCHEMA_VERSION}
+            "reserved_surfaces": dict(RESERVED_SURFACES), "ok": ok, "checks": checks,
+            "schema_version": SCHEMA_VERSION, "level": level, "scanned": scanned}
+        if escalated:
+            report["escalated"] = escalated
+        if not full:
+            report["skipped"] = ["sqlite integrity_check", "events_count",
+                                 f"ланцюжок і секрети до байта {start}"]
+        return report
+
+    #: Перевірки, без яких позначка «перевірено до» не просувається.
+    _MARK_CHECKS = ("ledger_chain", "secrets", "events_match")
+    #: Перевірки, без яких повна перевірка не вважається пройденою для `auto`.
+    _FULL_CHECKS = _MARK_CHECKS + ("events_count", "sqlite", "ledger_state", "symbols")
+
+    def _advance_doctor_mark(self, chain: dict | None, checks: list, mark: dict | None,
+                             full: bool, start: int) -> None:
+        """Позначку пишемо лише за чистого проходу; найкраща спроба (інший doctor поруч)."""
+        status = {item["name"]: item["ok"] for item in checks}
+        if chain is None or not all(status.get(name, True) for name in self._MARK_CHECKS):
+            return
+        full_ok = full and all(status.get(name, True) for name in self._FULL_CHECKS)
+        if chain["count"] == 0 and not full_ok:
+            return
+        if chain["last"] is None:
+            body = {"size": 0, "last_offset": 0, "last_length": 0, "last_seq": 0,
+                    "last_chain_hash": ""}
+        else:
+            offset, length = chain["last"]
+            body = {"size": offset + length, "last_offset": offset, "last_length": length,
+                    "last_seq": chain["seq"], "last_chain_hash": chain["head"]}
+        now = self.now()
+        body["version"] = 1
+        body["verified_at"] = now
+        body["full_at"] = now if full_ok else (mark or {}).get("full_at")
+        try:
+            write_json_atomic(self.doctor_mark_path, body)
+        except OSError:
+            pass
 
 
 def parse_actor(value: str | dict | None, *, default: str = "human:local") -> dict:

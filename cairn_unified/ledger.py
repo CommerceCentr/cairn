@@ -98,6 +98,54 @@ def verify(path: Path) -> dict:
     return verify_events(read_events(path))
 
 
+def scan(path: Path, start: int = 0, prev_hash: str = "0" * 64, prev_seq: int = 0,
+         limit: int | None = None, visit=None) -> dict:
+    """Потокова перевірка ланцюжка від межі подій `start` за один прохід.
+
+    Вирок той самий, що в `verify_events` (дубль id, `payload_hash`, ланцюжок,
+    seq поспіль), але журнал не збирається в список: `visit(подія, зсув,
+    довжина)` бачить кожну подію, навіть після першої проблеми ланцюжка, щоб
+    пошук секретів не залежав від того, де ланцюжок урвався. `limit` — як в
+    `iter_events`: недописаний рядок писаря не читається. Дубль event_id
+    видно лише в межах проходу; хвостовий прохід звіряє ідентичність із базою.
+    """
+    prev = prev_hash
+    seq = prev_seq
+    seen: set[str] = set()
+    problems: list[str] = []
+    count = 0
+    end = start
+    last: tuple[int, int] | None = None
+    for ev, offset, length in iter_events(path, start, limit):
+        count += 1
+        end = offset + length
+        if visit is not None:
+            visit(ev, offset, length)
+        if problems:
+            continue
+        eid = ev.get("event_id")
+        if eid in seen:
+            problems.append(f"дубль event_id {eid}")
+            continue
+        seen.add(eid)
+        phash = sha256_text(canonical(ev.get("payload")))
+        if phash != ev.get("payload_hash"):
+            problems.append(f"{eid}: payload_hash не збігається")
+            continue
+        expected = chain_hash(prev, int(ev.get("seq") or 0), eid,
+                              ev.get("event_type", ""), phash, ev)
+        if ev.get("prev_hash") != prev or ev.get("chain_hash") != expected:
+            problems.append(f"{eid}: розрив ланцюжка")
+            continue
+        if int(ev.get("seq") or 0) != seq + 1:
+            problems.append(f"{eid}: seq {ev.get('seq')} замість {seq + 1}")
+            continue
+        prev, seq = ev["chain_hash"], int(ev["seq"])
+        last = (offset, length)
+    return {"ok": not problems, "count": count, "problems": problems, "head": prev,
+            "seq": seq, "end": end, "last": last}
+
+
 def verify_events(events: list[dict]) -> dict:
     """Перевірка ланцюжка для вже завантажених подій (експорт/імпорт)."""
     prev = "0" * 64

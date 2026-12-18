@@ -139,7 +139,7 @@ def _descriptor(events: list[dict], name: str) -> dict:
 
 
 def run(root: Path, repo: Path, db: Path | None, apply: bool,
-        allowed_roots: list[Path] | None = None) -> dict:
+        allowed_roots: list[Path] | None = None, *, doctor: bool = True) -> dict:
     started = time.perf_counter()
     store = Store.open(root) if apply else None
     identity = code.git.identity(repo)
@@ -209,7 +209,7 @@ def run(root: Path, repo: Path, db: Path | None, apply: bool,
         if report["sessions_seen"] % 10 == 0:
             print(f"sessions {report['sessions_seen']}, indexed {report['sessions_indexed']}",
                   file=sys.stderr, flush=True)
-    if apply:
+    if apply and doctor:
         report["doctor_ok"] = store.doctor()["ok"]
     report["elapsed_seconds"] = round(time.perf_counter() - started, 3)
     return report

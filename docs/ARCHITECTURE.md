@@ -118,6 +118,27 @@ Store.mutate(op)  -> op(con) -> store.append(...)  -> ledger -> projections
 виходить з кодом 0. Межа: на Windows підміна падає гучно
 (`rebuild_swap_failed`), якщо інший процес тримає базу відкритою.
 
+**Перевірка (`doctor`).** Три рівні. `full` (типовий для `project doctor`
+без параметрів, для `restore_bundle` і для решти викликачів `Store.doctor()`)
+читає журнал один раз потоково: ланцюжок, `payload_hash`, секрети, звірка
+кожної застосованої події з рядком `events` (той самий `chain_hash` і `seq`)
+і кількість рядків `events` до `ledger_state.last_seq`, плюс
+`PRAGMA integrity_check`. `fast` перевіряє лише хвіст після позначки
+«перевірено до» (`runtime/doctor.json`: розмір, зсув і довжина останнього
+перевіреного рядка, його `seq` і `chain_hash`, час останнього повного
+проходу): позначка мусить указувати на справжній рядок журналу (як голова
+`ledger_state`), хвіст мусить стикуватися з нею; сторінок бази не сканує.
+Обидва рівні звіряють `ledger_state` і шукають чинні обʼєкти-символи поза
+`code_symbols`. Позначка просувається лише за чистого проходу (ланцюжок,
+секрети, звірка з базою), тому знайдений секрет повторюється в кожному
+наступному `fast`. `auto` — `fast`, але `full`, коли позначки немає, вона
+недійсна або повний прохід давніший за `CAIRN_DOCTOR_FULL_DAYS` (типово 7).
+`tools/sync_project_causality.py` (хук post-commit) кличе один `auto`
+наприкінці замість чотирьох повних у кожному кроці (з `--bundle` — `full`
+перед експортом).
+Межа `fast`: переписану середину журналу тієї самої довжини він не бачить —
+це ловить лише наступний `full`. Позначка локальна (`runtime/`), як і база.
+
 `require_human(actor)` блокує дії, які агент не має права виконувати
 (authority_required). Авторитетні класи — `human_authoritative` і
 `verified_system`.
@@ -213,7 +234,7 @@ rejected_or_revoked   відхилено/відкликано
 ```bash
 python -m cairn_unified mcp tools              # 13 інструментів
 python -m cairn_unified --root <path> project init
-python -m cairn_unified --root <path> project doctor
+python -m cairn_unified --root <path> project doctor [--level full|fast|auto]   # типово full
 python -m cairn_unified --root <path> project rebuild
 python -m cairn_unified --root <path> repo add <path>
 python -m cairn_unified --root <path> code index <repo_id>

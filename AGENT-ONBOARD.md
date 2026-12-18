@@ -33,7 +33,7 @@ API, жодного демона, жодної зовнішньої БД. Вер
 
 ```bash
 python -m cairn_unified --root <шлях> project init
-python -m cairn_unified --root <шлях> project doctor
+python -m cairn_unified --root <шлях> project doctor          # повна; --level fast — лише хвіст
 python -m cairn_unified --root <шлях> project rebuild
 python -m cairn_unified --root <шлях> mcp tools
 ```

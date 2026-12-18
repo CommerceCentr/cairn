@@ -153,7 +153,8 @@ def verify_stored(store: Store, repo: Path, repo_id: str) -> dict:
             "failures": failures[:20]}
 
 
-def run(root: Path, repo: Path, sources: list[Path], apply: bool) -> dict:
+def run(root: Path, repo: Path, sources: list[Path], apply: bool, *,
+        doctor: bool = True) -> dict:
     store = Store.open(root)
     repo_id = require_sources(repo, sources)
     archive = [json.loads(row["payload_json"]) for row in store.read(
@@ -324,7 +325,7 @@ def run(root: Path, repo: Path, sources: list[Path], apply: bool) -> dict:
             "matches": [{key: row[key] for key in
                          ("source", "event_id", "path", "commit", "committed_at")}
                         for row in matched] if not apply else [],
-            "doctor_ok": store.doctor()["ok"] if apply else None}
+            "doctor_ok": store.doctor()["ok"] if apply and doctor else None}
 
 
 def main() -> int:

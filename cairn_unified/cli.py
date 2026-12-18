@@ -54,7 +54,10 @@ def build_parser() -> argparse.ArgumentParser:
         return g, g.add_subparsers(dest="cmd", required=True)
 
     g, c = group("project")
-    c.add_parser("init"); c.add_parser("doctor"); c.add_parser("rebuild")
+    c.add_parser("init"); c.add_parser("rebuild")
+    gd = c.add_parser("doctor")
+    # Без параметра — повна перевірка (вимога мандата `ok: true` не слабшає).
+    gd.add_argument("--level", choices=("full", "fast", "auto"), default="full")
     gc = c.add_parser("config"); gc.add_argument("key")
 
     g, c = group("repo")
@@ -234,7 +237,7 @@ def dispatch(args, actor: dict):
     if group == "project" and cmd == "init":
         return Store(root).init()
     if group == "project" and cmd == "doctor":
-        return Store(root).doctor()
+        return Store(root).doctor(args.level)
     if group == "federation" and cmd == "restore":
         from . import federation
         return federation.restore_bundle(federation.load_bundle(args.path), args.target, actor)
