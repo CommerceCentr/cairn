@@ -41,11 +41,12 @@ def build(store, work_id: str, *, agent_id: str | None = None, purpose: str = "e
     repo_id = (task.get("scope") or {}).get("repo_id")
     repo = store.read_one("SELECT * FROM repositories WHERE id = ?", (repo_id,)) if repo_id else None
     revision = repo["head"] if repo else None
+    # Відбиток індексу — зі стану, який веде проєкція `code.indexed` (етап 4):
+    # раніше тут розбирали тіло останньої події індексу (~4 МБ) заради одного поля.
     index_row = store.read_one(
-        "SELECT recorded_at, payload_json FROM events WHERE event_type='code.indexed' AND aggregate_id=? "
-        "ORDER BY seq DESC LIMIT 1", (repo_id,)
+        "SELECT index_digest FROM code_index_state WHERE repo_id = ?", (repo_id,)
     ) if repo_id else None
-    semantic_revision = json.loads(index_row["payload_json"])["index_digest"] if index_row else None
+    semantic_revision = index_row["index_digest"] if index_row else None
     policy_version = str(store.config_value("policy_version")["value"])
 
     # Ключ мусить змінюватися і тоді, коли змінилася довіра/життєвий цикл

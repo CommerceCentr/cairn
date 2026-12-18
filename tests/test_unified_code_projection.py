@@ -316,7 +316,7 @@ def t10_fts_addressing_survives_vacuum(env: Env) -> None:
 
 def t11_schema_version(env: Env) -> None:
     from cairn_unified.ontology import DB_SCHEMA_VERSION
-    ok("версія схеми 4", DB_SCHEMA_VERSION == 4, str(DB_SCHEMA_VERSION))
+    ok("версія схеми не нижча за 4", DB_SCHEMA_VERSION >= 4, str(DB_SCHEMA_VERSION))
     cols = [r["name"] for r in env.store.read("PRAGMA table_info(code_symbols)")]
     ok("є колонка own_revision", "own_revision" in cols, str(cols))
     cols = [r["name"] for r in env.store.read("PRAGMA table_info(search_fallback)")]

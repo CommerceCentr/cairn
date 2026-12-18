@@ -40,6 +40,7 @@ SCRIPTS = (
     # Рівні doctor: швидкий хвіст після позначки, auto для синхронізації,
     # повний за замовчуванням у CLI; одна перевірка на синхронізацію.
     "test_unified_doctor_tiers.py",
+    "test_unified_event_bodies.py",
     "verify_was_rationale.py",
     "verify_auto_gate.py",
     "verify_causal_history.py",

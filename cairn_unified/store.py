@@ -36,6 +36,21 @@ _ENSURED: set[str] = set()
 WRITER_WAIT = 5.0
 #: Журнал порядку замків для тестів: None — не вестись.
 LOCK_TRACE: list | None = None
+
+#: Події, чиє тіло в `events.payload_json` зберігається без цих полів. Повне
+#: тіло лежить у журналі; рядок події там знаходить `events.ledger_offset`.
+#: Правило привʼязане до ТИПУ: читачі великих тіл інших типів (`git.commit_*`)
+#: беруть їх із бази й нічого не помічають.
+SLIM_BODIES: dict[str, tuple[str, ...]] = {"code.indexed": ("symbols", "edges", "files")}
+
+
+def stored_payload(event_type: str, payload: dict | None) -> str:
+    """Що кладемо в `events.payload_json`: повне тіло або урізане за типом."""
+    body = payload or {}
+    drop = SLIM_BODIES.get(event_type)
+    if drop:
+        body = {key: value for key, value in body.items() if key not in drop}
+    return canonical(body)
 _WRITERS: dict[str, dict] = {}
 _WRITERS_GUARD = threading.Lock()
 
@@ -151,6 +166,9 @@ class Store:
     def init(self) -> dict:
         path = self.cairn / "manifest.json"
         if path.exists():
+            # Як `open`: звірка з журналом пише в `events` колонками поточної схеми,
+            # тож стару базу спершу мігруємо (інакше — OperationalError на хвості).
+            self.migrate()
             self.reconcile()
             return {"replayed": True, **self.manifest()}
         for folder in INIT_FOLDERS:
@@ -288,7 +306,11 @@ class Store:
                     if self._pending_ledger is not None:
                         placed = ledger.append_lines(ledger.ledger_path(self.root), self._pending_ledger)
                         if placed:
-                            self._advance_ledger_state(con, self._pending_ledger[-1], *placed)
+                            for event, (offset, length) in zip(self._pending_ledger, placed):
+                                con.execute("UPDATE events SET ledger_offset = ?, ledger_length = ? "
+                                            "WHERE event_id = ?", (offset, length, event["event_id"]))
+                            self._advance_ledger_state(con, self._pending_ledger[-1], placed[0][0],
+                                                       *placed[-1])
                         # Файли objects/ — лише ПІСЛЯ запису журналу: відкочений пакет не лишає
                         # файлів для подій, яких у журналі немає.
                         for event in self._pending_materialize or []:
@@ -328,7 +350,7 @@ class Store:
                 "SELECT * FROM events WHERE idempotency_key = ?", (idempotency_key,)
             ).fetchone()
             if prev:
-                return {"replayed": True, **_event_from_row(prev)}
+                return {"replayed": True, **self._event_from_row(prev)}
         seq, prev_hash = self._next_position(con)
         stamp = self.now()
         event_id = prefixed("evt")
@@ -355,20 +377,11 @@ class Store:
         if self._pending_ledger is None:
             offset, length = ledger.append_line(ledger.ledger_path(self.root), event)
             self._advance_ledger_state(con, event, offset, offset, length)
+            self._insert_event(con, event, offset, length)
         else:
+            # Зсув рядка стане відомий після `append_lines`: `mutate` допише його.
             self._pending_ledger.append(event)
-        con.execute(
-            """INSERT INTO events(
-                event_id, seq, event_type, aggregate_id, actor_json, occurred_at, recorded_at,
-                causation_id, correlation_id, idempotency_key, payload_json, payload_hash,
-                prev_hash, chain_hash)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                event_id, seq, event_type, aggregate_id, canonical(actor), occurred_at or stamp, stamp,
-                causation_id, self.correlation_id, idempotency_key, canonical(payload),
-                phash, prev_hash, chash,
-            ),
-        )
+            self._insert_event(con, event, None, None)
         projections.apply(con, event)
         if self._pending_ledger is None:
             self.materialize(event)                 # рядок уже в журналі
@@ -480,22 +493,76 @@ class Store:
         if problem:
             raise self._diverged(f"останній застосований рядок пошкоджено: {problem}")
 
-    def _apply_ledger_event(self, con, ev: dict) -> None:
+    @staticmethod
+    def _insert_event(con, ev: dict, offset: int | None, length: int | None, *,
+                      ignore: bool = False) -> None:
+        """Єдиний шлях рядка `events` — і для `append`, і для звірки з журналом.
+
+        Раніше це були дві копії одного INSERT; правка тіла в одній без другої
+        дала б різну базу після живого запису й після перебудови.
+        """
         con.execute(
-            """INSERT OR IGNORE INTO events(
+            f"""INSERT {'OR IGNORE ' if ignore else ''}INTO events(
                 event_id, seq, event_type, aggregate_id, actor_json, occurred_at, recorded_at,
                 causation_id, correlation_id, idempotency_key, payload_json, payload_hash,
-                prev_hash, chain_hash)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                prev_hash, chain_hash, ledger_offset, ledger_length)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 ev["event_id"], int(ev["seq"]), ev["event_type"], ev.get("aggregate_id"),
                 canonical(ev.get("actor") or {}), ev["occurred_at"], ev["recorded_at"],
                 ev.get("causation_id"), ev.get("correlation_id"), ev.get("idempotency_key"),
-                canonical(ev.get("payload") or {}), ev["payload_hash"], ev["prev_hash"], ev["chain_hash"],
+                stored_payload(ev["event_type"], ev.get("payload")), ev["payload_hash"],
+                ev["prev_hash"], ev["chain_hash"], offset, length,
             ),
         )
+
+    def _apply_ledger_event(self, con, ev: dict, offset: int, length: int) -> None:
+        self._insert_event(con, ev, offset, length, ignore=True)
         projections.apply(con, ev)
         self.materialize(ev)
+
+    def _event_from_row(self, row) -> dict:
+        return {
+            "event_id": row["event_id"],
+            "seq": row["seq"],
+            "event_type": row["event_type"],
+            "aggregate_id": row["aggregate_id"],
+            "actor": json.loads(row["actor_json"]),
+            "occurred_at": row["occurred_at"],
+            "recorded_at": row["recorded_at"],
+            "payload": self._row_payload(row),
+            "payload_hash": row["payload_hash"],
+            "idempotency_key": row["idempotency_key"],
+        }
+
+    def event_payload(self, event_id: str) -> dict:
+        """Повне тіло події: з бази, а урізане — з рядка журналу за зсувом."""
+        row = self.read_one("SELECT * FROM events WHERE event_id = ?", (event_id,))
+        if row is None:
+            raise CairnError("event_not_found", f"подія {event_id} не знайдена", exit_code=2)
+        return self._row_payload(row)
+
+    def _row_payload(self, row) -> dict:
+        """Тіло рядка `events`. Повне тіло впізнаємо за хешем, а не за типом:
+        тоді й рядок, записаний до урізання, читається з бази."""
+        stored = row["payload_json"]
+        if sha256_text(stored) == row["payload_hash"]:
+            return json.loads(stored)
+        for event in self._pending_ledger or []:     # той самий пакет, журнал ще не записано
+            if event["event_id"] == row["event_id"]:
+                return event["payload"]
+        offset, length = row["ledger_offset"], row["ledger_length"]
+        if offset is None or not length:
+            raise self._diverged(f"тіло події {row['event_id']} урізане, а зсуву в журналі немає")
+        raw = ledger.read_line_at(ledger.ledger_path(self.root), int(offset), int(length))
+        try:
+            event = json.loads(raw)
+        except ValueError:
+            event = None
+        if (not isinstance(event, dict) or event.get("event_id") != row["event_id"]
+                or payload_hash(event.get("payload")) != row["payload_hash"]):
+            raise self._diverged(f"рядок журналу за зсувом {offset} не є подією {row['event_id']}")
+        return event["payload"]
 
     def _repo_path_fix(self, con) -> dict | None:
         """Тотожність репозиторію, якщо шлях у базі інший (інакше None).
@@ -615,7 +682,7 @@ class Store:
             last = (ev, offset, length)
             if ev["event_id"] in have:
                 continue
-            self._apply_ledger_event(con, ev)
+            self._apply_ledger_event(con, ev, offset, length)
             applied += 1
         if self._build_phase:
             size = last[1] + last[2] if last else 0
@@ -635,7 +702,7 @@ class Store:
             last = (ev, offset, length)
             if con.execute("SELECT 1 FROM events WHERE event_id = ?", (ev["event_id"],)).fetchone():
                 continue
-            self._apply_ledger_event(con, ev)
+            self._apply_ledger_event(con, ev, offset, length)
             applied += 1
         if last is not None:
             self._write_ledger_state(con, size, last)
@@ -1017,15 +1084,17 @@ class Store:
             mismatched: list[str] = []
             applied = [0]
 
-            def visit(ev: dict, offset: int, _length: int) -> None:
+            def visit(ev: dict, offset: int, length: int) -> None:
                 secrets.extend(secret_hits(ev.get("payload")))
                 if offset >= applied_to:
                     return                      # ще не застосовано: відкриття докладе
                 applied[0] += 1
-                row = con.execute("SELECT seq, chain_hash FROM events WHERE event_id = ?",
-                                  (ev.get("event_id"),)).fetchone()
+                row = con.execute("SELECT seq, chain_hash, payload_hash, ledger_offset, ledger_length "
+                                  "FROM events WHERE event_id = ?", (ev.get("event_id"),)).fetchone()
+                # Зсув звіряємо теж: за ним читається повне тіло урізаних подій.
                 if row is None or row["chain_hash"] != ev.get("chain_hash") \
-                        or row["seq"] != ev.get("seq"):
+                        or row["seq"] != ev.get("seq") or row["payload_hash"] != ev.get("payload_hash") \
+                        or row["ledger_offset"] != offset or row["ledger_length"] != length:
                     mismatched.append(str(ev.get("event_id")))
 
             chain = None
@@ -1055,6 +1124,7 @@ class Store:
             add("symbols", not orphans,
                 "чинні символи є в індексі" if not orphans else
                 "чинний символ поза code_symbols: " + ", ".join(row[0] for row in orphans[:5]))
+            add(*self._index_state_check(con))
             if full:
                 integrity = con.execute("PRAGMA integrity_check").fetchone()[0]
                 add("sqlite", integrity == "ok", str(integrity))
@@ -1084,7 +1154,29 @@ class Store:
     #: Перевірки, без яких позначка «перевірено до» не просувається.
     _MARK_CHECKS = ("ledger_chain", "secrets", "events_match")
     #: Перевірки, без яких повна перевірка не вважається пройденою для `auto`.
-    _FULL_CHECKS = _MARK_CHECKS + ("events_count", "sqlite", "ledger_state", "symbols")
+    _FULL_CHECKS = _MARK_CHECKS + ("events_count", "sqlite", "ledger_state", "symbols",
+                                   "index_state")
+
+    @staticmethod
+    def _index_state_check(con) -> tuple[str, bool, str]:
+        """`code_index_state.symbol_count` = рядків `code_symbols` того ж репозиторію.
+
+        Обидва пише одна проєкція в одній транзакції; розбіжність означає, що
+        `code_symbols` змінили повз подію (або проєкцію зламано).
+        """
+        bad = con.execute(
+            "SELECT s.repo_id, s.symbol_count, "
+            "(SELECT count(*) FROM code_symbols c WHERE c.repo_id = s.repo_id) AS n "
+            "FROM code_index_state s").fetchall()
+        problems = [f"{row['repo_id']}: стан {row['symbol_count']}, рядків {row['n']}"
+                    for row in bad if row["symbol_count"] != row["n"]]
+        stray = con.execute(
+            "SELECT DISTINCT repo_id FROM code_symbols WHERE repo_id NOT IN "
+            "(SELECT repo_id FROM code_index_state) LIMIT 5").fetchall()
+        problems += [f"{row[0]}: символи без стану індексу" for row in stray]
+        if problems:
+            return "index_state", False, "; ".join(problems[:5])
+        return "index_state", True, f"репозиторіїв {len(bad)}, кількість символів збігається"
 
     def _advance_doctor_mark(self, chain: dict | None, checks: list, mark: dict | None,
                              full: bool, start: int) -> None:
@@ -1131,21 +1223,6 @@ def require_human(actor: dict) -> None:
             "цю дію записує лише людина через CLI або панель, не агент",
             details={"actor": actor},
         )
-
-
-def _event_from_row(row: sqlite3.Row) -> dict:
-    return {
-        "event_id": row["event_id"],
-        "seq": row["seq"],
-        "event_type": row["event_type"],
-        "aggregate_id": row["aggregate_id"],
-        "actor": json.loads(row["actor_json"]),
-        "occurred_at": row["occurred_at"],
-        "recorded_at": row["recorded_at"],
-        "payload": json.loads(row["payload_json"]),
-        "payload_hash": row["payload_hash"],
-        "idempotency_key": row["idempotency_key"],
-    }
 
 
 def _coerce(sample, raw: str):

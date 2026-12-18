@@ -13,8 +13,11 @@ SCHEMA_VERSION = "2.0"
 #: 4 — `code_symbols.own_revision`; `search_fallback` має явний цілий ключ
 #: (адреса рядка `search_fts`); ревізії символів пишуться лише за зміни
 #: змісту, зниклі символи закриваються (`valid_until`).
+#: 5 — `events.ledger_offset`/`ledger_length`; тіло `code.indexed` у базі
+#: без `symbols`/`edges`/`files` (повне — у журналі за зсувом);
+#: `code_index_state`.
 #: Проєкція похідна від журналу, тому міграція = перебудова, а не ALTER.
-DB_SCHEMA_VERSION = 4
+DB_SCHEMA_VERSION = 5
 
 RELATION_REGISTRY: dict[str, dict] = {
     "depends_on": {"effect": "hard", "blocks": True},

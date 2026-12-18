@@ -62,25 +62,25 @@ def append_line(path: Path, event: dict) -> tuple[int, int]:
     return offset, len(line)
 
 
-def append_lines(path: Path, events: list[dict]) -> tuple[int, int, int] | None:
+def append_lines(path: Path, events: list[dict]) -> list[tuple[int, int]]:
     """Persist one transaction's contiguous events with a single sync.
 
-    Повертає (зсув першого рядка, зсув останнього, довжина останнього).
+    Повертає (зсув, довжина) кожного рядка в порядку `events`; порожній
+    перелік — нічого не записано.
     """
     if not events:
-        return None
+        return []
     path.parent.mkdir(parents=True, exist_ok=True)
+    placed: list[tuple[int, int]] = []
     with path.open("ab") as fh:
-        first = fh.seek(0, os.SEEK_END)
-        last = first
-        length = 0
+        fh.seek(0, os.SEEK_END)
         for event in events:
             line = (canonical(event) + "\n").encode("utf-8")
-            last, length = fh.tell(), len(line)
+            placed.append((fh.tell(), len(line)))
             fh.write(line)
         fh.flush()
         os.fsync(fh.fileno())
-    return first, last, length
+    return placed
 
 
 def chain_hash(prev: str, seq: int, event_id: str, event_type: str, phash: str,

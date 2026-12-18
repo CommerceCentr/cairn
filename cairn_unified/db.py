@@ -26,7 +26,11 @@ CREATE TABLE IF NOT EXISTS events (
     payload_json TEXT NOT NULL,
     payload_hash TEXT NOT NULL,
     prev_hash TEXT NOT NULL,
-    chain_hash TEXT NOT NULL
+    chain_hash TEXT NOT NULL,
+    -- Рядок події в ledger.jsonl: зсув у байтах і довжина з переводом рядка.
+    -- Тіло `code.indexed` тут урізане (див. store.SLIM_BODIES), повне — за зсувом.
+    ledger_offset INTEGER,
+    ledger_length INTEGER
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_events_idem
     ON events(idempotency_key) WHERE idempotency_key IS NOT NULL;
@@ -178,6 +182,16 @@ CREATE TABLE IF NOT EXISTS code_symbols (
 );
 CREATE INDEX IF NOT EXISTS idx_symbols_key ON code_symbols(repo_id, stable_key);
 CREATE INDEX IF NOT EXISTS idx_symbols_path ON code_symbols(repo_id, path);
+-- Стан індексу коду на репозиторій. Пише лише проєкція `code.indexed`, тож
+-- перебудова з журналу дає те саме. symbol_count звіряє doctor із code_symbols.
+CREATE TABLE IF NOT EXISTS code_index_state (
+    repo_id TEXT PRIMARY KEY,
+    index_digest TEXT,
+    revision TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    symbol_count INTEGER NOT NULL,
+    indexed_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS code_edges (
     id TEXT PRIMARY KEY,
     repo_id TEXT NOT NULL,

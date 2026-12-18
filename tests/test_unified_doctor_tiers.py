@@ -302,7 +302,8 @@ def s11_full_counts_db_rows(case: Case) -> None:
     ok("повний зелений", case.store.doctor("full")["ok"])
     case.sql("INSERT INTO events SELECT 'evt_extra', -5, event_type, aggregate_id, actor_json, "
              "occurred_at, recorded_at, causation_id, correlation_id, NULL, payload_json, "
-             "payload_hash, prev_hash, chain_hash FROM events WHERE seq = 1")
+             "payload_hash, prev_hash, chain_hash, ledger_offset, ledger_length "
+             "FROM events WHERE seq = 1")
     full = case.store.doctor("full")
     ok("повний бачить зайвий рядок у базі", not check(full, "events_count")["ok"],
        check(full, "events_count")["detail"])

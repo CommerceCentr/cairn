@@ -314,6 +314,10 @@ def _code(con, event, p):
         body["valid_until"] = when
         body["updated_at"] = when
         _object(con, event, body)
+    con.execute(
+        "INSERT OR REPLACE INTO code_index_state(repo_id, index_digest, revision, event_id, "
+        "symbol_count, indexed_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (repo, p.get("index_digest"), head, event["event_id"], len(wanted), when))
     con.execute("DELETE FROM code_edges WHERE repo_id = ?", (repo,))
     for edge in p.get("edges") or []:
         con.execute(

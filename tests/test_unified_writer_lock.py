@@ -248,9 +248,9 @@ def w6_lock_order_and_unlocked_build(case: Case) -> None:
     original = Store._apply_ledger_event
     key = str(case.store.cairn / "runtime" / "ledger.lock")
 
-    def spy(self, con, ev):
+    def spy(self, con, ev, *where):
         depths.append(store_mod._WRITERS.get(key, {}).get("depth", 0))
-        return original(self, con, ev)
+        return original(self, con, ev, *where)
     Store._apply_ledger_event = spy
     store_mod.LOCK_TRACE = []
     try:
