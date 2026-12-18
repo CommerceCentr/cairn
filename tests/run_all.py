@@ -68,6 +68,8 @@ SCRIPTS = (
     "verify_journal_marker.py",
     "verify_surfaces.py",
     "verify_auto_capture.py",
+    # Черга правок хука: нова/неіндексована правка й падіння привʼязки не губляться.
+    "test_hook_pending.py",
     "verify_archive_failure.py",
     # Переносність, зони без колізій, спільна картина — у воротах,
     # бо саме на це питання користувач мусить мати відповідь прогоном.

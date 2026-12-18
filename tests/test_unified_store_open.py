@@ -288,7 +288,12 @@ def s8_hook_does_not_migrate(case: Case) -> None:
     ok("хук завершується кодом 0", code == 0)
     ok("схема не мігрована", case.stored_version() == DB_SCHEMA_VERSION - 1, str(case.stored_version()))
     ok("резервної копії немає", not list(case.db.parent.glob("*.bak")))
-    ok("зріз хука не просунуто", not snapshot.exists())
+    # Свідома зміна (черга __pending__): знімок пишеться ДО відкриття сховища,
+    # тож на migration_required він існує, але без жодної правки в черзі,
+    # бо тека-фікстура не є репозиторієм і змінених шляхів немає.
+    saved = json.loads(snapshot.read_text(encoding="utf-8")) if snapshot.exists() else {}
+    ok("знімок хука не губить правок (черга порожня, бо правок не було)",
+       saved.get(hook.PENDING_KEY, []) == [], str(saved)[:120])
     lines = [ln for ln in log.read_text(encoding="utf-8").splitlines() if ln.strip()] if log.exists() else []
     ok("у лозі рівно один рядок про міграцію", len(lines) == 1 and "migrat" in lines[0].lower(),
        str(lines)[:200])
