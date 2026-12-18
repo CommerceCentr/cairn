@@ -79,8 +79,8 @@ def discover(repo_path: str) -> list[str]:
 
 
 def index(store, repo_id: str, actor: dict) -> dict:
-    """Індексує репозиторій і пише один event `code.indexed`."""
-    from . import git  # локальний імпорт: уникаємо циклу з work.py
+    """Індексує репозиторій і пише знімок або різницю (`code.delta`)."""
+    from . import delta, git  # локальний імпорт: уникаємо циклу з work.py
 
     repo = store.read_one("SELECT * FROM repositories WHERE id = ?", (repo_id,))
     if repo is None:
@@ -96,31 +96,7 @@ def index(store, repo_id: str, actor: dict) -> dict:
         edges.extend(parsed.get("edges") or [])
     symbols.sort(key=lambda item: item["stable_key"])
     edges.sort(key=lambda item: item["id"])
-    revision = git.head(repo["path"])
-    payload = {
-        "repo_id": repo_id,
-        "revision": revision,
-        "symbols": symbols,
-        "edges": edges,
-        "extractor": "php-token-get-all/1.0",
-        "capabilities": list(CAPABILITIES),
-        "files": files,
-        "index_digest": sha256_text(
-            json.dumps([symbols, edges], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        ),
-    }
-
-    def op(con):
-        ev = store.append(con, "code.indexed", repo_id, payload, actor)
-        return {
-            "repo_id": repo_id,
-            "revision": revision,
-            "symbols": len(symbols),
-            "edges": len(edges),
-            "files": len(files),
-            "index_digest": payload["index_digest"],
-            "event_id": ev["event_id"],
-            "replayed": ev["replayed"],
-        }
-
-    return store.mutate(op)
+    symbols, edges = delta.clean(symbols), delta.clean(edges)
+    return delta.write(
+        store, repo_id, git.head(repo["path"]), actor, extractor="php-token-get-all/1.0",
+        capabilities=CAPABILITIES, build=lambda con: (symbols, edges))

@@ -16,8 +16,16 @@ SCHEMA_VERSION = "2.0"
 #: 5 — `events.ledger_offset`/`ledger_length`; тіло `code.indexed` у базі
 #: без `symbols`/`edges`/`files` (повне — у журналі за зсувом);
 #: `code_index_state`.
+#: 6 — `code.index_delta`: різниця індексу замість повного знімка. Нових таблиць
+#: немає, версію піднято навмисно: читач схеми 5 вставив би рядок різниці,
+#: не прикладаючи її, і вона вже ніколи б не приклалась.
 #: Проєкція похідна від журналу, тому міграція = перебудова, а не ALTER.
-DB_SCHEMA_VERSION = 5
+DB_SCHEMA_VERSION = 6
+
+#: Види подій, без знання яких журнал не можна правильно відтворити. Сховище
+#: оголошує їх у `manifest.json` (`ledger_features`) з першою такою подією;
+#: читач, що не знає оголошеного, відмовляє, а не мовчки пропускає події.
+LEDGER_FEATURES = frozenset({"code.index_delta"})
 
 RELATION_REGISTRY: dict[str, dict] = {
     "depends_on": {"effect": "hard", "blocks": True},

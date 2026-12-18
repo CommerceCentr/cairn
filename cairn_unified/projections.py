@@ -6,6 +6,7 @@ import json
 import sqlite3
 
 from .canon import canonical, payload_hash
+from .code import delta
 from .db import has_fts
 
 
@@ -265,7 +266,91 @@ def _code(con, event, p):
     objects = {row["id"]: row for row in con.execute(
         "SELECT id, valid_from, valid_until, recorded_at FROM objects "
         "WHERE object_type = 'symbol' AND namespace = ?", (f"repo:{repo}",))}
+    # Зниклі символи: рядок виходить із поточного індексу, обʼєкт закривається
+    # в часі (valid_until), а не лишається «чинним» без підстав.
+    gone = [sid for sid in current if sid not in wanted]
+    gone += [sid for sid, obj in objects.items()
+             if sid not in wanted and sid not in current and obj["valid_until"] is None]
+    _symbols(con, event, p, wanted, gone, current, objects)
+    edges = p.get("edges") or []
+    con.execute(
+        "INSERT OR REPLACE INTO code_index_state(repo_id, index_digest, revision, event_id, "
+        "symbol_count, indexed_at, extractor, snapshot_records, delta_records, diverged_event_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL)",
+        (repo, p.get("index_digest"), head, event["event_id"], len(wanted), when,
+         p.get("extractor"), len(wanted) + len(edges)))
+    con.execute("DELETE FROM code_edges WHERE repo_id = ?", (repo,))
+    for edge in edges:
+        _edge(con, repo, head, edge)
 
+
+def _code_delta(con, event, p):
+    """Різниця: ті самі три множини, що `_code` виводить зі знімка, уже готові.
+
+    Прикладається лише до стану, від якого її пораховано. Чужа база (імпорт
+    пакета у сховище з власним індексом) — стан не міняється, лишається
+    позначка, і наступна локальна індексація пише повний знімок.
+    """
+    repo = p["repo_id"]
+    head, when = p["revision"], event["recorded_at"]
+    state = con.execute("SELECT * FROM code_index_state WHERE repo_id = ?", (repo,)).fetchone()
+    if state is None:
+        con.execute(
+            "INSERT INTO code_index_state(repo_id, revision, event_id, symbol_count, indexed_at, "
+            "diverged_event_id) VALUES (?, '', ?, 0, ?, ?)",
+            (repo, event["event_id"], when, event["event_id"]))
+        return
+    if not state["index_digest"] or state["index_digest"] != p.get("base_digest"):
+        con.execute("UPDATE code_index_state SET diverged_event_id = ? WHERE repo_id = ?",
+                    (event["event_id"], repo))
+        return
+    wanted = {sym["id"]: _symbol_row(sym, p) for sym in p.get("upserted") or []}
+    gone = [sid for sid in p.get("removed") or [] if sid not in wanted]
+    current, objects = {}, {}
+    for sid in [*wanted, *gone]:
+        row = con.execute("SELECT * FROM code_symbols WHERE id = ? AND repo_id = ?",
+                          (sid, repo)).fetchone()
+        if row is not None:
+            current[sid] = row
+        obj = con.execute(
+            "SELECT id, valid_from, valid_until, recorded_at FROM objects "
+            "WHERE id = ? AND object_type = 'symbol' AND namespace = ?",
+            (sid, f"repo:{repo}")).fetchone()
+        if obj is not None:
+            objects[sid] = obj
+    _symbols(con, event, p, wanted, gone, current, objects)
+    for eid in p.get("edges_removed") or []:
+        con.execute("DELETE FROM code_edges WHERE id = ? AND repo_id = ?", (eid, repo))
+    for edge in p.get("edges_upserted") or []:
+        con.execute("DELETE FROM code_edges WHERE id = ? AND repo_id = ?", (edge["id"], repo))
+        _edge(con, repo, head, edge)
+    con.execute("UPDATE code_edges SET revision = ? WHERE repo_id = ? AND revision <> ?",
+                (head, repo, head))
+    # symbol_count — з події, а не з таблиці: тоді doctor звіряє два незалежні числа.
+    con.execute(
+        "UPDATE code_index_state SET index_digest = ?, revision = ?, event_id = ?, "
+        "symbol_count = ?, indexed_at = ?, delta_records = delta_records + ? WHERE repo_id = ?",
+        (p.get("index_digest"), head, event["event_id"], int(p["symbol_count"]), when,
+         delta.cost(p), repo))
+
+
+def _edge(con, repo: str, head: str, edge: dict) -> None:
+    con.execute(
+        """INSERT INTO code_edges(
+            id, repo_id, from_key, to_key, relation_type, confidence, revision, precision)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            edge["id"], repo, edge["from_key"], edge["to_key"], edge["relation_type"],
+            float(edge.get("confidence") or 1), head, edge.get("precision") or "heuristic",
+        ),
+    )
+
+
+def _symbols(con, event, p, wanted: dict, gone: list, current: dict, objects: dict) -> None:
+    """Додані й змінені (`wanted`) та вилучені (`gone`) символи — спільний шлях
+    знімка й різниці. `current`/`objects` — чинні рядки щонайменше цих символів."""
+    repo = p["repo_id"]
+    head, when = p["revision"], event["recorded_at"]
     for sid, row in wanted.items():
         old = current.get(sid)
         obj = objects.get(sid)
@@ -299,13 +384,8 @@ def _code(con, event, p):
     con.execute(
         "UPDATE code_symbols SET revision = ? WHERE repo_id = ? AND own_revision = 0 AND revision <> ?",
         (head, repo, head))
-    # Зниклі символи: рядок виходить із поточного індексу, обʼєкт закривається
-    # в часі (valid_until), а не лишається «чинним» без підстав.
-    gone = [sid for sid in current if sid not in wanted]
-    gone += [sid for sid, obj in objects.items()
-             if sid not in wanted and sid not in current and obj["valid_until"] is None]
     for sid in gone:
-        con.execute("DELETE FROM code_symbols WHERE id = ?", (sid,))
+        con.execute("DELETE FROM code_symbols WHERE id = ? AND repo_id = ?", (sid, repo))
         obj = objects.get(sid)
         if obj is None or obj["valid_until"] is not None:
             continue
@@ -314,21 +394,6 @@ def _code(con, event, p):
         body["valid_until"] = when
         body["updated_at"] = when
         _object(con, event, body)
-    con.execute(
-        "INSERT OR REPLACE INTO code_index_state(repo_id, index_digest, revision, event_id, "
-        "symbol_count, indexed_at) VALUES (?, ?, ?, ?, ?, ?)",
-        (repo, p.get("index_digest"), head, event["event_id"], len(wanted), when))
-    con.execute("DELETE FROM code_edges WHERE repo_id = ?", (repo,))
-    for edge in p.get("edges") or []:
-        con.execute(
-            """INSERT INTO code_edges(
-                id, repo_id, from_key, to_key, relation_type, confidence, revision, precision)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                edge["id"], repo, edge["from_key"], edge["to_key"], edge["relation_type"],
-                float(edge.get("confidence") or 1), p["revision"], edge.get("precision") or "heuristic",
-            ),
-        )
 
 
 def _repo(con, event, p):
@@ -465,6 +530,7 @@ HANDLERS = {
     "session.upserted": _session,
     "evidence.recorded": _evidence,
     "code.indexed": _code,
+    "code.index_delta": _code_delta,
     "repository.upserted": _repo,
     "gate.upserted": _gate,
     "workflow_definition.upserted": _wdef,

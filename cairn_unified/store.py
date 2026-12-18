@@ -13,11 +13,13 @@ import time
 from pathlib import Path
 
 from . import ledger, projections
+from .code import delta
 from .canon import canonical, iso, parse_iso, payload_hash, prefixed, sha256_text, utcnow, write_json_atomic
 from .db import connect, ensure, set_version as db_set_version, stored_version as db_stored_version
 from .errors import CairnError
 from .ledger import chain_hash
-from .ontology import DB_SCHEMA_VERSION, DEFAULTS, RESERVED_SURFACES, SCHEMA_VERSION
+from .ontology import (DB_SCHEMA_VERSION, DEFAULTS, LEDGER_FEATURES, RESERVED_SURFACES,
+                       SCHEMA_VERSION)
 from .redact import redact_value, secret_hits_line
 
 
@@ -41,7 +43,10 @@ LOCK_TRACE: list | None = None
 #: тіло лежить у журналі; рядок події там знаходить `events.ledger_offset`.
 #: Правило привʼязане до ТИПУ: читачі великих тіл інших типів (`git.commit_*`)
 #: беруть їх із бази й нічого не помічають.
-SLIM_BODIES: dict[str, tuple[str, ...]] = {"code.indexed": ("symbols", "edges", "files")}
+SLIM_BODIES: dict[str, tuple[str, ...]] = {
+    "code.indexed": ("symbols", "edges", "files"),
+    "code.index_delta": ("upserted", "removed", "edges_upserted", "edges_removed"),
+}
 
 
 def stored_payload(event_type: str, payload: dict | None) -> str:
@@ -138,6 +143,7 @@ class Store:
         self._pending_materialize: list[dict] | None = None
         self.correlation_id: str | None = None
         self._pending_ledger: list[dict] | None = None
+        self._declared: set[str] = set()
 
     def clock(self):
         fn = getattr(self, "_clock", None)
@@ -152,6 +158,7 @@ class Store:
         store = cls(root)
         if not (store.cairn / "manifest.json").exists():
             raise CairnError("not_initialized", "немає .cairn/manifest.json — спочатку project init", exit_code=2)
+        store.check_ledger_features()
         store.migrate(allow=migrate)
         store.finish_objects_swap()
         store.reconcile()
@@ -163,11 +170,40 @@ class Store:
             raise CairnError("not_initialized", "manifest відсутній", exit_code=2)
         return json.loads(path.read_text(encoding="utf-8"))
 
+    def check_ledger_features(self) -> None:
+        """Відмова, якщо журнал оголошує події, яких цей код не вміє відтворити."""
+        try:
+            declared = self.manifest().get("ledger_features") or []
+        except (CairnError, OSError, ValueError):
+            return                                       # про маніфест скаже той, хто його читає
+        unknown = sorted(set(map(str, declared)) - LEDGER_FEATURES)
+        if unknown:
+            raise CairnError(
+                "ledger_feature_unknown",
+                f"журнал містить події, яких цей код не знає: {', '.join(unknown)}; оновіть Cairn",
+                exit_code=4, details={"unknown": unknown, "known": sorted(LEDGER_FEATURES)})
+
+    def _declare_feature(self, event_type: str) -> None:
+        """Оголосити вид події в маніфесті з першою такою подією. Найкраща спроба:
+        маніфест без позначки не робить журнал неправильним."""
+        if event_type not in LEDGER_FEATURES or event_type in self._declared:
+            return
+        self._declared.add(event_type)
+        try:
+            body = self.manifest()
+            known = list(body.get("ledger_features") or [])
+            if event_type not in known:
+                body["ledger_features"] = sorted([*known, event_type])
+                write_json_atomic(self.cairn / "manifest.json", body)
+        except (CairnError, OSError, ValueError):
+            pass
+
     def init(self) -> dict:
         path = self.cairn / "manifest.json"
         if path.exists():
             # Як `open`: звірка з журналом пише в `events` колонками поточної схеми,
             # тож стару базу спершу мігруємо (інакше — OperationalError на хвості).
+            self.check_ledger_features()
             self.migrate()
             self.reconcile()
             return {"replayed": True, **self.manifest()}
@@ -351,6 +387,7 @@ class Store:
             ).fetchone()
             if prev:
                 return {"replayed": True, **self._event_from_row(prev)}
+        self._declare_feature(event_type)
         seq, prev_hash = self._next_position(con)
         stamp = self.now()
         event_id = prefixed("evt")
@@ -517,6 +554,7 @@ class Store:
         )
 
     def _apply_ledger_event(self, con, ev: dict, offset: int, length: int) -> None:
+        self._declare_feature(ev["event_type"])
         self._insert_event(con, ev, offset, length, ignore=True)
         projections.apply(con, ev)
         self.materialize(ev)
@@ -713,6 +751,7 @@ class Store:
 
     def rebuild(self) -> dict:
         """Відтворює проєкцію з журналу. Стара база лишається, доки нова не готова."""
+        self.check_ledger_features()
         with self._rebuild_lock("rebuild_in_progress"):
             return self._rebuild_locked()
 
@@ -1083,6 +1122,7 @@ class Store:
             secrets: list[str] = []
             mismatched: list[str] = []
             applied = [0]
+            replay = delta.Replay() if full else None
 
             def visit(ev: dict, offset: int, length: int, raw: bytes) -> None:
                 # Чистий за літералами рядок не обходимо: той самий вирок, у рази швидше.
@@ -1090,6 +1130,8 @@ class Store:
                 if offset >= applied_to:
                     return                      # ще не застосовано: відкриття докладе
                 applied[0] += 1
+                if replay is not None:
+                    replay.feed(ev)
                 row = con.execute("SELECT seq, chain_hash, payload_hash, ledger_offset, ledger_length "
                                   "FROM events WHERE event_id = ?", (ev.get("event_id"),)).fetchone()
                 # Зсув звіряємо теж: за ним читається повне тіло урізаних подій.
@@ -1120,6 +1162,12 @@ class Store:
                                          (int(state["last_seq"]),)).fetchone()[0]
                     add("events_count", stored == applied[0],
                         f"у базі {stored}, у журналі {applied[0]}")
+                if replay is not None and state is not None:
+                    problems = replay.problems + replay.compare(
+                        con, ledger_grew=lambda c: int(self._ledger_state(c)["size"]) > applied_to)
+                    add("index_replay", not problems,
+                        f"різниць відтворено {replay.deltas}" if not problems else
+                        "; ".join(problems[:5]))
             orphans = con.execute(
                 "SELECT o.id FROM objects o WHERE o.object_type = 'symbol' AND o.valid_until IS NULL "
                 "AND NOT EXISTS (SELECT 1 FROM code_symbols c WHERE c.id = o.id) LIMIT 6").fetchall()
@@ -1149,7 +1197,7 @@ class Store:
         if escalated:
             report["escalated"] = escalated
         if not full:
-            report["skipped"] = ["sqlite integrity_check", "events_count",
+            report["skipped"] = ["sqlite integrity_check", "events_count", "index_replay",
                                  f"ланцюжок і секрети до байта {start}"]
         return report
 
@@ -1157,7 +1205,7 @@ class Store:
     _MARK_CHECKS = ("ledger_chain", "secrets", "events_match")
     #: Перевірки, без яких повна перевірка не вважається пройденою для `auto`.
     _FULL_CHECKS = _MARK_CHECKS + ("events_count", "sqlite", "ledger_state", "symbols",
-                                   "index_state")
+                                   "index_state", "index_replay")
 
     @staticmethod
     def _index_state_check(con) -> tuple[str, bool, str]:
@@ -1167,7 +1215,7 @@ class Store:
         `code_symbols` змінили повз подію (або проєкцію зламано).
         """
         bad = con.execute(
-            "SELECT s.repo_id, s.symbol_count, "
+            "SELECT s.repo_id, s.symbol_count, s.diverged_event_id, "
             "(SELECT count(*) FROM code_symbols c WHERE c.repo_id = s.repo_id) AS n "
             "FROM code_index_state s").fetchall()
         problems = [f"{row['repo_id']}: стан {row['symbol_count']}, рядків {row['n']}"
@@ -1178,7 +1226,13 @@ class Store:
         problems += [f"{row[0]}: символи без стану індексу" for row in stray]
         if problems:
             return "index_state", False, "; ".join(problems[:5])
-        return "index_state", True, f"репозиторіїв {len(bad)}, кількість символів збігається"
+        detail = f"репозиторіїв {len(bad)}, кількість символів збігається"
+        # Не вада сховища: стан чинний, а наступна індексація запише повний знімок.
+        apart = [f"{row['repo_id']} ({row['diverged_event_id']})" for row in bad
+                 if row["diverged_event_id"]]
+        if apart:
+            detail += "; різницю не прикладено, база чужа: " + ", ".join(apart[:5])
+        return "index_state", True, detail
 
     def _advance_doctor_mark(self, chain: dict | None, checks: list, mark: dict | None,
                              full: bool, start: int) -> None:

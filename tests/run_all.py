@@ -42,6 +42,7 @@ SCRIPTS = (
     "test_unified_doctor_tiers.py",
     "test_unified_event_bodies.py",
     "test_unified_secret_scan.py",
+    "test_unified_index_delta.py",
     "verify_was_rationale.py",
     "verify_auto_gate.py",
     "verify_causal_history.py",

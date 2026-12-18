@@ -373,53 +373,39 @@ def index(store, repo_id: str, actor: dict, paths: list[str] | None = None,
     if historical:
         fresh += historical_files(repo["path"], repo_id,
                                   {item["path"] for item in fresh})
-    # Проєкція `code.indexed` видаляє всі символи репозиторію перед вставкою
-    # (projections.py:168-169). Частковий `--paths` без злиття стер би решту,
-    # тому повертаємо в пейлоад і ті символи, яких ми не переіндексували.
-    if paths is not None:
+    fresh = code.delta.clean(fresh)
+    revision = code.git.head(repo["path"])
+
+    def build(con):
+        """Повний новий стан. Часткова індексація (`paths`) доповнює його
+        символами, яких ми не переіндексували: без них вони були б вилучені."""
+        if paths is None:
+            return fresh, []
         touched = set(paths)
         kept = []
-        for row in store.read("SELECT * FROM code_symbols WHERE repo_id = ?", (repo_id,)):
+        for row in con.execute("SELECT * FROM code_symbols WHERE repo_id = ?", (repo_id,)):
             if row["path"] in touched and not (
                     row["precision"] == "historical_file"
                     and not (Path(repo["path"]) / row["path"]).exists()):
                 continue
-            span = json.loads(row["span_json"] or "{}")
-            kept.append({
+            item = {
                 "id": row["stable_key"], "stable_key": row["stable_key"],
                 "language": row["language"], "qualified_name": row["qualified_name"],
                 "fingerprint": row["fingerprint"], "body_fingerprint": row["body_fingerprint"],
                 "precision": row["precision"], "path": row["path"],
-                "revision": row["revision"], "span": span,
-            })
-        symbols = kept + fresh
-        symbols.sort(key=lambda item: item["stable_key"])
-    else:
-        symbols = fresh
-    revision = code.git.head(repo["path"])
-    payload = {
-        "repo_id": repo_id, "revision": revision, "symbols": symbols, "edges": [],
-        "extractor": "python-generic-v1-grammar/1.0",
-        "capabilities": ("text.utf8", "v1.address-grammar", "python.ast", "git.revision", "file.span"),
-        "files": sorted({s["path"] for s in symbols}),
-        "index_digest": sha256_text(
-            json.dumps([symbols, []], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        ),
-    }
+                "span": json.loads(row["span_json"] or "{}"),
+            }
+            # Символ, проіндексований на цьому ж HEAD, власної ревізії не набуває:
+            # інакше часткова індексація змінювала б кожен символ репозиторію.
+            if row["own_revision"] or row["revision"] != revision:
+                item["revision"] = row["revision"]
+            kept.append(item)
+        return sorted(kept + fresh, key=lambda item: item["stable_key"]), []
 
-    def op(con):
-        # Re-importing the same session must not append an identical full
-        # projection event to the shared ledger on every run.
-        key = f"code-index:{repo_id}:{revision}:{payload['index_digest']}"
-        ev = store.append(con, "code.indexed", repo_id, payload, actor, key)
-        return {
-            "repo_id": repo_id, "revision": revision, "symbols": len(symbols),
-            "edges": 0, "files": len(payload["files"]),
-            "index_digest": payload["index_digest"], "event_id": ev["event_id"],
-            "replayed": ev["replayed"], "extractor": payload["extractor"],
-        }
-
-    return store.mutate(op)
+    return code.delta.write(
+        store, repo_id, revision, actor, extractor="python-generic-v1-grammar/1.0",
+        capabilities=("text.utf8", "v1.address-grammar", "python.ast", "git.revision", "file.span"),
+        build=build)
 
 
 def resolve(store, repo_id: str, path: str, line: int | None = None,

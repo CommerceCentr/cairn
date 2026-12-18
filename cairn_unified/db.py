@@ -182,7 +182,7 @@ CREATE TABLE IF NOT EXISTS code_symbols (
 );
 CREATE INDEX IF NOT EXISTS idx_symbols_key ON code_symbols(repo_id, stable_key);
 CREATE INDEX IF NOT EXISTS idx_symbols_path ON code_symbols(repo_id, path);
--- Стан індексу коду на репозиторій. Пише лише проєкція `code.indexed`, тож
+-- Стан індексу коду на репозиторій. Пише лише проєкція подій індексу, тож
 -- перебудова з журналу дає те саме. symbol_count звіряє doctor із code_symbols.
 CREATE TABLE IF NOT EXISTS code_index_state (
     repo_id TEXT PRIMARY KEY,
@@ -190,7 +190,13 @@ CREATE TABLE IF NOT EXISTS code_index_state (
     revision TEXT NOT NULL,
     event_id TEXT NOT NULL,
     symbol_count INTEGER NOT NULL,
-    indexed_at TEXT NOT NULL
+    indexed_at TEXT NOT NULL,
+    extractor TEXT,
+    -- Бюджет: записів у останньому знімку і в різницях після нього.
+    snapshot_records INTEGER NOT NULL DEFAULT 0,
+    delta_records INTEGER NOT NULL DEFAULT 0,
+    -- Різниця, що не приклалась (чужа база); наступна індексація пише знімок.
+    diverged_event_id TEXT
 );
 CREATE TABLE IF NOT EXISTS code_edges (
     id TEXT PRIMARY KEY,

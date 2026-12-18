@@ -266,7 +266,7 @@ def t6_doctor_offsets(env: Env) -> None:
 
 def t7_migration(env: Env) -> None:
     from cairn_unified.ontology import DB_SCHEMA_VERSION
-    ok("версія схеми 5", DB_SCHEMA_VERSION == 5, str(DB_SCHEMA_VERSION))
+    ok("версія схеми не нижча за 5", DB_SCHEMA_VERSION >= 5, str(DB_SCHEMA_VERSION))
     ev = env.index(T1, "head-1", many(80))
     full, _o, _l = env.ledger_line(ev["event_id"])
     # Імітуємо базу версії 4: повне тіло в events, без зсувів, без стану індексу.
@@ -282,7 +282,7 @@ def t7_migration(env: Env) -> None:
     from cairn_unified.store import _ENSURED
     _ENSURED.discard(str(env.store.db_path))
     reopened = Store.open(env.root)
-    ok("версія піднята до 5", reopened.schema_state()["stored"] == 5)
+    ok("версія піднята до поточної", reopened.schema_state()["stored"] == DB_SCHEMA_VERSION)
     row = reopened.read_one("SELECT * FROM events WHERE event_id = ?", (ev["event_id"],))
     ok("після міграції тіло урізане", len(row["payload_json"]) < 2048, str(len(row["payload_json"])))
     ok("після міграції зсув записано", row["ledger_offset"] is not None)
@@ -304,7 +304,7 @@ def t8_init_migrates(env: Env) -> None:
     _ENSURED.discard(str(env.store.db_path))
     result = other.init()
     ok("init на наявному сховищі повертає replayed", result["replayed"] is True)
-    ok("init мігрував стару базу", other.schema_state()["stored"] == 5)
+    ok("init мігрував стару базу", other.schema_state()["stored"] == other.schema_state()["reader"])
 
 
 CASES = (

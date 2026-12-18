@@ -4,6 +4,6 @@ Parser adapter returns normalized symbol records only. It never takes domain
 decisions: trust, lifecycle and eligibility stay in the core.
 """
 
-from . import git, php
+from . import delta, git, php
 
-__all__ = ["git", "php"]
+__all__ = ["delta", "git", "php"]

@@ -30,12 +30,14 @@ def require_exclusive_store(store, repo_id: str) -> dict:
     for row in store.read(
             "SELECT event_type, aggregate_id, payload_json FROM events WHERE "
             "event_type IN ('repository.upserted','git.commit_indexed',"
-            "'git.commit_retracted','code.indexed','object.upserted')"):
+            "'git.commit_retracted','code.indexed','code.index_delta',"
+            "'object.upserted')"):
         event_type = str(row["event_type"])
         payload = json.loads(row["payload_json"] or "{}")
         if event_type == "repository.upserted":
             observed.add(str(payload.get("id") or row["aggregate_id"] or ""))
-        elif event_type in {"git.commit_indexed", "git.commit_retracted", "code.indexed"}:
+        elif event_type in {"git.commit_indexed", "git.commit_retracted",
+                            "code.indexed", "code.index_delta"}:
             observed.add(str(payload.get("repo_id") or row["aggregate_id"] or ""))
         elif event_type == "object.upserted":
             semantic = payload.get("semantic") or {}

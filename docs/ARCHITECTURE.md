@@ -103,10 +103,24 @@ Store.mutate(op)  -> op(con) -> store.append(...)  -> ledger -> projections
 веде `code_index_state` (на репозиторій: `index_digest`, `revision`, подія-джерело,
 `symbol_count`); `context.py` бере відбиток індексу звідти.
 
+**Різниці індексу.** Зазвичай індексація пише `code.index_delta` — лише змінене від
+стану з відбитком `base_digest`; повний `code.indexed` — коли стану немає,
+змінився `extractor`, різниця не приклалась або їх бюджет вичерпано
+(`code/delta.py`, один записувач для обох індексаторів). Якщо відбиток і
+`revision` стану вже такі, не пишеться нічого. Базу задає відбиток, а не
+id події: відновлення з пакета дає подіям нові id. Чужа база — стан не
+міняється, `code_index_state.diverged_event_id` називає подію, а наступна
+індексація пише знімок. План рахується поза замком записувача; під замком
+звіряється, що подія-джерело стану та сама. Відбиток береться з нормальної
+форми запису — рівно полів `code_symbols`, — тож стан із бази і стан,
+складений із журналу, порівнянні: це й робить перевірка `index_replay`
+повного `doctor`. Вид події, без якого журнал не відтворити, оголошується в
+`manifest.json` (`ledger_features`); невідомий — `ledger_feature_unknown`.
+
 **Тіла подій у базі.** Рядок `events` пишеться одним шляхом (`Store._insert_event`)
 і для `append`, і для звірки з журналом; він несе `ledger_offset` і `ledger_length`
 свого рядка в `ledger.jsonl`. Тіло `code.indexed` у `events.payload_json` зберігається
-без `symbols`, `edges`, `files` (`store.SLIM_BODIES`; правило привʼязане до типу,
+без `symbols`, `edges`, `files`, тіло `code.index_delta` — без переліків змін (`store.SLIM_BODIES`; правило привʼязане до типу,
 інші події лежать повністю) — решта полів верхнього рівня (`repo_id`,
 `index_digest`, `revision`) лишається, тож читачі на кшталт
 `tools/causal_scope.py` і `federation.inspect` працюють без правок. Повне тіло дає
