@@ -43,6 +43,8 @@ SCRIPTS = (
     "test_unified_event_bodies.py",
     "test_unified_secret_scan.py",
     "test_unified_index_delta.py",
+    # Шум із шляхів виводу не витісняє справжнє з пошуку: фільтр у SQL до LIMIT.
+    "test_unified_search_exclude.py",
     "verify_was_rationale.py",
     "verify_auto_gate.py",
     "verify_causal_history.py",

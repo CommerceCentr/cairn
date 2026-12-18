@@ -58,6 +58,7 @@ TOOLS = [
          "text": {"type": "string"}, "object_type": {"type": "string"},
          "subject_id": {"type": "string"}, "predicate": {"type": "string"},
          "as_of": {"type": "string"}, "limit": {"type": "integer"},
+         "include_excluded": {"type": "boolean"},
      }, [])},
     {"name": "cairn_code_explore", "description": "Символи за stable identity та ревізією, зв'язки коду.",
      "inputSchema": _schema({
@@ -234,7 +235,7 @@ def call_tool(store, name: str, arguments: dict | None, actor: dict | None = Non
         found = semantic.query(
             store, text=args.get("text"), object_type=args.get("object_type"),
             subject_id=args.get("subject_id"), predicate=args.get("predicate"),
-            as_of=args.get("as_of"),
+            as_of=args.get("as_of"), include_excluded=bool(args.get("include_excluded")),
         )
         limit = _limit(args)
         data = {
@@ -247,6 +248,8 @@ def call_tool(store, name: str, arguments: dict | None, actor: dict | None = Non
             "as_of": found["as_of"],
             "progressive_fetch": "cairn decision list / cairn assertion explain <id>",
         }
+        if "excluded_by_path" in found:
+            data["excluded_by_path"] = found["excluded_by_path"]
         return _result(store, data, subjects=[row["id"] for row in found["objects"][:limit]],
                        trust="source_observed")
 

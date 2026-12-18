@@ -135,6 +135,8 @@ def build_parser() -> argparse.ArgumentParser:
     cs = c.add_parser("supersede"); cs.add_argument("object_id"); cs.add_argument("--summary", required=True)
     cv = c.add_parser("revoke"); cv.add_argument("object_id"); cv.add_argument("--reason", required=True)
     cq = c.add_parser("query"); cq.add_argument("--text"); cq.add_argument("--type")
+    cq.add_argument("--all", action="store_true",
+                    help="включити шляхи з search.exclude_paths")
     c.add_parser("list")
 
     g, c = group("assertion")
@@ -363,7 +365,8 @@ def dispatch(args, actor: dict):
         if cmd == "revoke":
             return semantic.revoke(store, object_id=args.object_id, actor=actor, reason=args.reason)
         if cmd == "query":
-            return semantic.query(store, text=args.text, object_type=args.type)
+            return semantic.query(store, text=args.text, object_type=args.type,
+                                  include_excluded=args.all)
         return semantic.query(store, object_type="decision")
 
     if group == "assertion":

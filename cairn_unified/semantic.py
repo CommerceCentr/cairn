@@ -372,9 +372,47 @@ def _visible_sql(as_of: str | None, known_at: str | None, active_only: bool) -> 
     return (" AND ".join(parts) or "1=1"), params
 
 
+def exclude_patterns(store) -> list[str]:
+    """Шаблони `search.exclude_paths` із шарів конфігу; помилкове значення — гучна помилка."""
+    value = store.config_value("search.exclude_paths")["value"]
+    if (not isinstance(value, list)
+            or not all(isinstance(item, str) and item.strip() for item in value)):
+        raise CairnError(
+            "search_config_invalid",
+            "search.exclude_paths мусить бути списком непорожніх рядків", exit_code=2)
+    return list(value)
+
+
+def _exclude_sql(patterns: list[str]) -> tuple[str, list]:
+    """SQL-умова «символ лежить за одним зі шаблонів» над `o` (objects).
+
+    `dir/` — префікс від кореня репозиторію, порівнюється `substr`-ом, тож
+    `_`, `%`, `[` у ньому літеральні (LIKE їх би тлумачив). Без `/` — GLOB
+    за базовим імʼям файла; зі `/` усередині — GLOB за повним шляхом
+    (`*` там перетинає `/`). Регістр значущий. Обʼєкт ↔ рядок символа 1:1:
+    обидва `id` — первинні ключі.
+    """
+    conds: list[str] = []
+    params: list = []
+    for pattern in patterns:
+        if pattern.endswith("/"):
+            conds.append("substr(cs.path, 1, ?) = ?")
+            params += [len(pattern), pattern]
+        elif "/" not in pattern:
+            conds.append("replace(cs.path, rtrim(cs.path, replace(cs.path, '/', '')), '') GLOB ?")
+            params.append(pattern)
+        else:
+            conds.append("cs.path GLOB ?")
+            params.append(pattern)
+    sql = ("(o.object_type = 'symbol' AND EXISTS (SELECT 1 FROM code_symbols cs "
+           "WHERE cs.id = o.id AND (" + " OR ".join(conds) + ")))")
+    return sql, params
+
+
 def _text_match(store, text: str, *, object_type: str | None = None, trust: str | None = None,
                 as_of: str | None = None, known_at: str | None = None,
-                active_only: bool = True) -> list[str]:
+                active_only: bool = True, exclude: list[str] | None = None,
+                stats: dict | None = None) -> list[str]:
     """Пошук за текстом через FTS5, із запасом на збірки без нього.
 
     Таблиця `search_fts` ЗАПОВНЮВАЛАСЬ і ніколи не читалася: пошук робив
@@ -384,6 +422,12 @@ def _text_match(store, text: str, *, object_type: str | None = None, trust: str 
 
     Тип, довіра й видимість відбираються в SQL до `LIMIT 500`; рядки індексу
     закритих обʼєктів лишаються — вони потрібні для `as_of`.
+
+    `exclude` — шаблони шляхів (`search.exclude_paths`): символи за ними
+    відсікаються в SQL ДО `LIMIT 500`. Запасний LIKE-прохід вмикається лише
+    коли FTS не знайшов нічого й БЕЗ фільтра шляху; інакше «усе виключено»
+    підмінилося б підрядковим збігом. `stats["excluded_by_path"]` — скільки
+    збігів сховано (без ліміту, ті самі інші умови).
     """
     needle = (text or "").strip()
     if not needle:
@@ -398,25 +442,47 @@ def _text_match(store, text: str, *, object_type: str | None = None, trust: str 
         where.append("o.trust_class = ?")
         params.append(trust)
     extra = " AND ".join(where)
+    xsql, xparams = (None, [])
+    if exclude and (not object_type or object_type == "symbol"):
+        xsql, xparams = _exclude_sql(exclude)
+    if stats is not None and exclude:
+        stats["excluded_by_path"] = 0
+    keep = f" AND NOT {xsql}" if xsql else ""
+    kparams = xparams if xsql else []
+    fts_from = ("FROM search_fts JOIN objects o ON o.id = search_fts.object_id "
+                f"WHERE search_fts MATCH ? AND {extra}")
+    like = f"%{needle.lower()}%"
+    like_from = ("FROM search_fallback f JOIN objects o ON o.id = f.object_id "
+                 f"WHERE (lower(f.title) LIKE ? OR lower(f.body) LIKE ?) AND {extra}")
+
+    def hidden(con, sql_from: str, head: tuple) -> None:
+        if xsql and stats is not None:
+            stats["excluded_by_path"] = con.execute(
+                f"SELECT COUNT(DISTINCT o.id) {sql_from} AND {xsql}",
+                (*head, *params, *xparams)).fetchone()[0]
+
     con = store.connect()
     try:
         if has_fts(con):
             # `MATCH` із префіксом: користувач пише слово, не FTS-синтаксис.
             escaped = needle.replace('"', " ")
+            match = (f'"{escaped}"*',)
             rows = con.execute(
-                "SELECT search_fts.object_id FROM search_fts JOIN objects o "
-                "ON o.id = search_fts.object_id "
-                f"WHERE search_fts MATCH ? AND {extra} LIMIT 500",
-                (f'"{escaped}"*', *params),
+                f"SELECT search_fts.object_id {fts_from}{keep} LIMIT 500",
+                (*match, *params, *kparams),
             ).fetchall()
             if rows:
+                hidden(con, fts_from, match)
                 return [row["object_id"] for row in rows]
-        like = f"%{needle.lower()}%"
+            if xsql and con.execute(
+                    f"SELECT 1 {fts_from} LIMIT 1", (*match, *params)).fetchone():
+                hidden(con, fts_from, match)      # збіги були, і всі виключено
+                return []
         rows = con.execute(
-            "SELECT f.object_id FROM search_fallback f JOIN objects o ON o.id = f.object_id "
-            f"WHERE (lower(f.title) LIKE ? OR lower(f.body) LIKE ?) AND {extra} LIMIT 500",
-            (like, like, *params),
+            f"SELECT f.object_id {like_from}{keep} LIMIT 500",
+            (like, like, *params, *kparams),
         ).fetchall()
+        hidden(con, like_from, (like, like))
         return [row["object_id"] for row in rows]
     finally:
         con.close()
@@ -425,7 +491,11 @@ def _text_match(store, text: str, *, object_type: str | None = None, trust: str 
 def query(store, *, object_type: str | None = None, trust: str | None = None,
           as_of: str | None = None, known_at: str | None = None,
           text: str | None = None, active_only: bool = True,
-          predicate: str | None = None, subject_id: str | None = None) -> dict:
+          predicate: str | None = None, subject_id: str | None = None,
+          include_excluded: bool = False) -> dict:
+    """`include_excluded=True` вимикає `search.exclude_paths`. Якщо фільтр
+    налаштований і діє, у відповіді є `excluded_by_path` — скільки збігів
+    сховано; без налаштування ключа немає."""
     # Фільтри — у SQL, не повним скануванням у Python. Індекси
     # `idx_objects_type` і `idx_assert_subject` існували від початку й не
     # використовувалися: `SELECT *` читав таблицю цілком, а потім Python
@@ -438,8 +508,11 @@ def query(store, *, object_type: str | None = None, trust: str | None = None,
     if trust:
         sql.append("AND trust_class = ?")
         params.append(trust)
+    exclude = [] if (include_excluded or not text) else exclude_patterns(store)
+    stats: dict = {}
     ids = (_text_match(store, text, object_type=object_type, trust=trust, as_of=as_of,
-                       known_at=known_at, active_only=active_only) if text else None)
+                       known_at=known_at, active_only=active_only,
+                       exclude=exclude, stats=stats) if text else None)
     if ids is not None:
         if not ids:
             objects = []
@@ -464,12 +537,15 @@ def query(store, *, object_type: str | None = None, trust: str | None = None,
     assertions = [row for row in assertions if _visible(row, as_of, known_at, active_only)]
     if active_only and as_of is None:
         assertions = [row for row in assertions if row["trust_class"] != "rejected_or_revoked"]
-    return {
+    result = {
         "as_of": as_of,
         "known_at": known_at,
         "objects": [_public_object(row) for row in objects],
         "assertions": [_public_assertion(row) for row in assertions],
     }
+    if exclude and text and text.strip():
+        result["excluded_by_path"] = stats.get("excluded_by_path", 0)
+    return result
 
 
 def revisions(store, object_id: str) -> list[dict]:

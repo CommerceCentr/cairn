@@ -162,4 +162,8 @@ DEFAULTS = {
     "lease_ttl_sec": 3600,
     "command_allowlist": ["python", "php", "git"],
     "policy_version": "1",
+    #: Шаблони шляхів, символи яких не потрапляють у ТЕКСТОВИЙ пошук
+    #: (`semantic.query`). Індекс і зв'язки не чіпаються. Ключ плоский, з
+    #: крапкою в імені, як усі ключі шарів конфігу. Див. `semantic.query`.
+    "search.exclude_paths": [],
 }

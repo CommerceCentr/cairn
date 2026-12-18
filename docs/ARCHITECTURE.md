@@ -278,6 +278,14 @@ python -m cairn_unified --root <path> context compile <work_id> --budget 8000
 python -m cairn_unified --root <path> why node <path> --commit <sha> --budget 8000
 ```
 
+Текстовий пошук (`semantic.query(text=…)`, `decision query --text`,
+`cairn_semantic_query`) можна звузити ключем конфігу `search.exclude_paths`
+(плоский ключ у `.cairn/config/project.json` та інших шарах): символи за
+шляхами виводу прогонів (`evidence/`, `*.log`) відсікаються в SQL до
+`LIMIT 500`, а відповідь має `excluded_by_path`. Індекс, `code_symbols` і
+причинні звʼязки не змінюються, обʼєкти типів, відмінних від `symbol`, не
+фільтруються; `--all` / `include_excluded` вимикає фільтр.
+
 Усі команди — JSON на stdout. Вихідні коди: 0 — успіх; 1 — не знайдено
 (це **відповідь**, не збій); 2 — помилка використання/контракту;
 3 — доменна помилка (типова для `CairnError`); 4 — відмова
